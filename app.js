@@ -1704,7 +1704,7 @@ function renderScanResultCard(s,justRegistered){
   if(currentPaid){payHtml=`<span class="pill paid">دفع شهر ${curNum} ✓</span>${!prevPaid?`<div style="margin-top:7px;"><span class="pill unpaid">لم يتم دفع شهر ${prevNum}</span></div>`:''}`;}
   else if(prevPaid){payHtml=`<div style="display:flex;flex-direction:column;gap:8px;"><span class="pill paid" style="width:max-content;">دفع شهر ${prevNum} ✓</span><button class="btn gold" id="payCurrentBtn">💳 دفع الشهر الحالي (${curNum})</button></div>`;}
   else{payHtml=`<div style="display:flex;flex-direction:column;gap:8px;"><span class="pill unpaid" style="width:max-content;">لم يتم دفع شهر ${prevNum}</span><div class="sr-actions" style="margin-top:0;"><button class="btn gold" id="payCurrentBtn">💳 دفع الشهر الحالي (${curNum})</button><button class="btn outline" id="payPreviousBtn">💳 دفع الشهر السابق (${prevNum})</button></div></div>`;}
-  box.innerHTML=`<div class="card scan-result-card"><div class="sr-head"><div><p class="sr-name">✔ ${escapeHtml(s.name)}</p><div style="color:var(--ink-soft);font-size:12px;">${justRegistered?'تم تسجيل حضور اليوم':'الطالب مسجّل حضور اليوم بالفعل'}</div><div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${lastHtml}</div></div><div>${payHtml}</div></div><div class="info-grid" style="margin-top:12px;"><div class="info-item"><div class="k">تليفون الطالب</div><div class="v">${escapeHtml(s.phone||'—')}</div></div><div class="info-item"><div class="k">تليفون ولي الأمر</div><div class="v">${escapeHtml(s.parentPhone||'—')}</div></div><div class="info-item"><div class="k">الاشتراك الشهري${getGroup(s.groupId)?` — ${escapeHtml(getGroup(s.groupId).name)}`:''}</div><div class="v">${feeDisplayHtml(s, currentYm)}</div></div></div><div class="sr-hint">⌨ <span class="kbd">Shift</span>+<span class="kbd">Enter</span> دفع الشهر الحالي · <span class="kbd">Shift</span>+<span class="kbd">Backspace</span> شهر سابق · <span class="kbd">Shift</span>+<span class="kbd">P</span> دفع سريع · <span class="kbd">Esc</span> إلغاء</div><div class="sr-actions"><button class="btn outline" id="editFromScanBtn">✎ تعديل بيانات</button><button class="btn outline" id="fullProfileBtn">📅 السجل الكامل</button></div></div>`;
+  box.innerHTML=`<div class="card scan-result-card"><div class="sr-head"><div><p class="sr-name">✔ ${escapeHtml(s.name)}</p><div style="color:var(--ink-soft);font-size:12px;">${justRegistered?'تم تسجيل حضور اليوم':'الطالب مسجّل حضور اليوم بالفعل'}</div><div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${lastHtml}</div></div><div>${payHtml}</div></div><div class="info-grid" style="margin-top:12px;"><div class="info-item"><div class="k">تليفون الطالب</div><div class="v">${escapeHtml(s.phone||'—')}</div></div><div class="info-item"><div class="k">تليفون ولي الأمر</div><div class="v">${escapeHtml(s.parentPhone||'—')}</div></div><div class="info-item"><div class="k">الاشتراك الشهري${getGroup(s.groupId)?` — ${escapeHtml(getGroup(s.groupId).name)}`:''}</div><div class="v">${feeDisplayHtml(s, currentYm)}</div></div></div><div class="sr-hint">⌨ <span class="kbd">Shift</span>+<span class="kbd">Enter</span> دفع الشهر الحالي · <span class="kbd">Shift</span>+<span class="kbd">M</span> شهر سابق · <span class="kbd">Shift</span>+<span class="kbd">P</span> دفع سريع · <span class="kbd">Esc</span> إلغاء</div><div class="sr-actions"><button class="btn outline" id="editFromScanBtn">✎ تعديل بيانات</button><button class="btn outline" id="fullProfileBtn">📅 السجل الكامل</button></div></div>`;
   function recordPayment(ym){
     openPaymentModal(s, ym, ()=>{ renderScanResultCard(s,false); renderGroupStudentList(); renderGroupStats(); renderGroupPayments(); });
   }
@@ -3871,7 +3871,7 @@ document.getElementById('settingsBtn').onclick = ()=>{
 
 /* ============ اختصارات الدفع السريع (Shift + ...) ============
    الطالب النشط = آخر طالب اتعرّف عليه بمسح RFID ناجح.
-   Shift+Enter → دفع الشهر الحالي | Shift+Backspace → دفع شهر سابق | Shift+P → شاشة الدفع السريع | Esc → إغلاق/إلغاء
+   Shift+Enter → دفع الشهر الحالي | Shift+M → دفع شهر سابق | Shift+P → شاشة الدفع السريع | Esc → إغلاق/إلغاء
    - بتشتغل والتركيز على خانة المسح (مع منع تفعيلها بالغلط من حرف P جاي من قارئ الكروت)
    - مفيش تسجيل للدفع إلا بعد تأكيد صريح، ومفيش دفع مكرر لنفس الشهر
    - الكتابة العادية مبتتأثرش: لو الخانة فيها نص بيتكتب/بيتمسح عادي، وفي الـ textarea مفيش اعتراض */
@@ -4089,9 +4089,8 @@ document.addEventListener('keydown', function(e){
   if(!shortcutsEnabled()) return;
   const t = e.target, editable = isEditableEl(t);
 
-  if(e.key==='Enter' || e.key==='Backspace'){
-    if(e.key==='Enter' && t && t.tagName==='TEXTAREA') return;            // سطر جديد عادي في الملاحظات
-    if(e.key==='Backspace' && editable && t.value) return;               // مسح عادي أثناء الكتابة
+  if(e.key==='Enter'){
+    if(t && t.tagName==='TEXTAREA') return;                              // سطر جديد عادي في الملاحظات
     if(document.querySelector('.pay-overlay')){ e.preventDefault(); e.stopPropagation(); return; }
     const s = getActiveStudent();
     if(!s){
@@ -4103,11 +4102,11 @@ document.addEventListener('keydown', function(e){
     e.preventDefault(); e.stopPropagation();
     if(e.repeat || now < SC_LOCK_UNTIL) return;                          // منع التكرار من ضغطة مستمرة
     SC_LOCK_UNTIL = now + 400;
-    if(e.key==='Enter') requestPayment(s, ymKey());
-    else openPastMonthsPicker(s);
+    requestPayment(s, ymKey());
     return;
   }
-  if(e.code==='KeyP'){
+  if(e.code==='KeyP' || e.code==='KeyM'){                                // P = دفع سريع | M = شهر سابق (Month)
+    const isPast = e.code==='KeyM';
     if(editable && t.value) return;                                      // حرف P عادي وسط كتابة
     if(gap < 40) return;                                                 // سرعة قارئ كروت مش ضغط إنسان
     if(document.querySelector('.pay-overlay')){ if(!editable){ e.preventDefault(); } return; }
@@ -4119,7 +4118,8 @@ document.addEventListener('keydown', function(e){
       if(editable && t.value && t.value.length===1){ t.value=''; t.dispatchEvent(new Event('input',{bubbles:true})); }
       if(now < SC_LOCK_UNTIL) return;
       SC_LOCK_UNTIL = performance.now() + 400;
-      openQuickPayment();
+      if(isPast){ const st = getActiveStudent(); if(st) openPastMonthsPicker(st); else showToast('امسح كارت الطالب الأول (مفيش طالب نشط)'); }
+      else openQuickPayment();
     }, editable ? 70 : 0);
   }
 }, true);
