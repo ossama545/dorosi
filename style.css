@@ -308,6 +308,16 @@ nav.tabs button.active{
 .day-chip:hover{ border-color:var(--ink-faint); }
 .day-chip.active{ background:var(--green-soft); border-color:var(--green); color:var(--green); }
 .group-header-card{ display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; }
+.group-pricing-card{ margin-bottom:18px; }
+.group-pricing-list{ display:flex; flex-direction:column; gap:8px; }
+.group-pricing-row{
+  display:grid; grid-template-columns:minmax(0,1fr) auto auto; align-items:center; gap:12px;
+  padding:10px 12px; border:1px solid var(--border); border-radius:10px; background:var(--surface-2);
+}
+.group-pricing-row > div{ display:flex; flex-direction:column; gap:2px; min-width:0; }
+.group-pricing-row b{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.group-pricing-row small{ color:var(--ink-soft); font-size:11px; }
+.group-price-value{ color:var(--green); font-weight:700; white-space:nowrap; }
 
 /* =====================================================================
    NOTIFY / PARENT MESSAGES
@@ -657,6 +667,8 @@ kbd{
 .quick-history-entry{display:flex;justify-content:space-between;padding:5px 0;border-top:1px dashed var(--border);font-size:12px;}
 .quick-history-entry small{color:var(--ink-soft);}
 @media(max-width:480px){
+  .group-pricing-row{ grid-template-columns:1fr auto; }
+  .group-pricing-row button{ grid-column:1 / -1; width:100%; }
   .quick-pay-summary{grid-template-columns:1fr 1fr;}
   .quick-payment-modal{padding:18px;}
   .quick-pay-menu{grid-template-columns:1fr;}

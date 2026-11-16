@@ -16,7 +16,7 @@ let currentUID = null;
 
 /* ============ Storage ============ */
 let DATA = [];    // students: {id,name,barcode,phone,parentPhone,fee,notes,groupId,attendance,payments}
-let GROUPS = [];  // {id,name,days:[],time,createdAt}
+let GROUPS = [];  // {id,name,days:[],time,createdAt,monthlyPrice,priceHistory:[{effectiveFrom,price}]}
 let ACTIVE_SESSION = null; // الحصة المفتوحة للمسح الآن: {id,date,groupIds,openedAt,days:[],resolvedGroupIds:[]}
 let SESSIONS = []; // سجل الحصص الأسبوعية القابلة للاستكمال (إضافة جديدة متوافقة مع القديم): {id,groupIds,days:[],resolvedGroupIds:[],status:'pending'|'completed',createdAt,updatedAt}
 let IN_SESSION_UI = false; // هل الشاشة المعروضة الآن هي شاشة "الحصة الحالية" وليس شاشة مجموعة عادية (يمنع تداخل بيانات الحصة مع باقي الصفحات)
@@ -96,7 +96,8 @@ async function loadData(){
     const ref = userRef();
     const snap = await ref.get();
     const d = snap.exists ? snap.data() : {};
-    GROUPS = Array.isArray(d.groups) ? d.groups : [];
+    GROUPS = Array.isArray(d.groups) ? d.groups.map(normalizeGroup).filter(Boolean) : [];
+    const groupsNeedMigration = canon(d.groups||[]) !== canon(GROUPS);
     SETTINGS = Object.assign({...DEFAULT_SETTINGS}, d.settings || {});
     SESSIONS = Array.isArray(d.sessions) ? d.sessions.map(normalizeSessionRecord).filter(Boolean) : [];
     const baseMeta = { groups:d.groups||[], activeSession:d.activeSession||null, sessions:d.sessions||[], settings:d.settings||{} };
@@ -135,6 +136,7 @@ async function loadData(){
     SAVED.students = new Map(DATA.concat(ARCHIVE).map(s=>[s.id, canon(s)]));
     SAVED.meta = {}; META_KEYS.forEach(k=> SAVED.meta[k] = canon(baseMeta[k]));
     LOAD_OK = true;
+    if(groupsNeedMigration) saveData();
     if(staleSingleDay){
       const r = singleDayAbsences(staleSingleDay);
       // لو محدش اتسجل حاضر خالص، غالبًا الحصة اتفتحت بالغلط: نقفلها من غير ما نسجل غياب لحد
@@ -367,6 +369,33 @@ function showToast(msg){
   showToast._h = setTimeout(()=>t.classList.remove('show'), 1800);
 }
 function getGroup(id){ return GROUPS.find(g=>g.id===id); }
+function normalizeGroup(g){
+  if(!g || !g.id) return null;
+  const history = Array.isArray(g.priceHistory) ? g.priceHistory
+    .map(x=>({effectiveFrom:String(x.effectiveFrom||''), price:Number(x.price)}))
+    .filter(x=>/^\d{4}-\d{2}$/.test(x.effectiveFrom) && Number.isFinite(x.price) && x.price>=0)
+    .sort((a,b)=>a.effectiveFrom.localeCompare(b.effectiveFrom)) : [];
+  const current = g.monthlyPrice==null || g.monthlyPrice==='' ? null : Number(g.monthlyPrice);
+  return {...g, days:Array.isArray(g.days)?g.days:[], priceHistory:history,
+    monthlyPrice:Number.isFinite(current)&&current>=0 ? current : (history.length ? history[history.length-1].price : null)};
+}
+function groupPriceForYm(g, ym){
+  if(!g) return null;
+  const history = Array.isArray(g.priceHistory) ? g.priceHistory : [];
+  let match = null;
+  history.forEach(x=>{ if(x.effectiveFrom<=ym) match=x; });
+  if(match) return Number(match.price);
+  if(history.length) return null;
+  return g.monthlyPrice==null || g.monthlyPrice==='' ? null : Number(g.monthlyPrice);
+}
+function studentPriceForYm(s, ym){
+  const g = getGroup(s?.groupId);
+  if(g) return groupPriceForYm(g, ym);
+  return Number.isFinite(Number(s?.fee)) && Number(s.fee)>0 ? Number(s.fee) : null;
+}
+function formatPrice(price){
+  return price==null ? 'غير محدد' : `${Number(price).toLocaleString('ar-EG')} ج.م`;
+}
 function groupLabel(g){
   if(!g) return '';
   const days = (g.days&&g.days.length) ? g.days.join('-') : '';
@@ -568,6 +597,7 @@ function renderGroupsList(){
       <div class="gstats">
         <span>👥 ${members.length} طالب</span>
         <span>💰 ${paid}/${members.length} دفعوا</span>
+        <span class="${groupPriceForYm(g,ymKey())==null?'pill warn':''}">💳 ${formatPrice(groupPriceForYm(g,ymKey()))}</span>
       </div>
       <div class="gbar"><div class="gbar-fill" style="width:${pct}%"></div></div>
       <button type="button" class="btn outline small gcard-open">فتح المجموعة ←</button>
@@ -590,6 +620,19 @@ function renderGroupsList(){
   }
   html += `<div class="add-group-card" id="addGroupCard">+ مجموعة جديدة</div>`;
   grid.innerHTML = html;
+  const pricing = document.getElementById('groupPricingPanel');
+  if(pricing){
+    pricing.innerHTML = `<div class="card group-pricing-card">
+      <div class="section-title" style="margin:0 0 10px;"><span>💳 أسعار الاشتراكات حسب المجموعة</span><div class="line"></div></div>
+      <div class="group-pricing-list">${GROUPS.length ? GROUPS.map(g=>{
+        const price=groupPriceForYm(g,ymKey()), count=DATA.filter(s=>s.groupId===g.id).length;
+        return `<div class="group-pricing-row"><div><b>${escapeHtml(g.name)}</b><small>${count} طالب</small></div>
+          <span class="${price==null?'pill warn':'group-price-value'}">${formatPrice(price)}</span>
+          <button class="btn outline small" data-price-group="${g.id}">تعديل السعر</button></div>`;
+      }).join('') : '<div class="empty" style="padding:18px;">لا توجد مجموعات بعد.</div>'}</div>
+    </div>`;
+    pricing.querySelectorAll('[data-price-group]').forEach(btn=>btn.onclick=()=>openGroupModal(getGroup(btn.dataset.priceGroup)));
+  }
   grid.querySelectorAll('.group-card').forEach(c=>{
     c.onclick = ()=> openGroup(c.dataset.id==='__none__' ? null : c.dataset.id);
   });
@@ -610,6 +653,8 @@ function openGroupModal(existing){
         </div>
       </div>
       <div class="field"><label>الميعاد</label><input id="g_time" value="${existing?escapeHtml(existing.time||''):''}" placeholder="مثلاً: 6:00 مساءً"></div>
+      <div class="field"><label>سعر الاشتراك الشهري (جنيه)</label><input id="g_price" type="number" min="0" step="0.01" value="${existing && existing.monthlyPrice!=null?existing.monthlyPrice:''}" placeholder="اتركه فارغًا ليظهر كغير محدد"></div>
+      ${existing && existing.priceHistory?.length ? `<div class="scan-hint">سجل الأسعار: ${existing.priceHistory.map(x=>`${escapeHtml(ymLabel(x.effectiveFrom))}: ${formatPrice(x.price)}`).join(' · ')}</div>` : ''}
       <div class="modal-actions">
         ${existing?'<button class="btn danger" id="delGroupBtn">حذف المجموعة</button>':''}
         <button class="btn outline" id="cancelBtn">إلغاء</button>
@@ -640,10 +685,24 @@ function openGroupModal(existing){
     if(!name){ showToast('اكتب اسم المجموعة'); return; }
     const days = Array.from(ov.querySelectorAll('.day-chip.active')).map(c=>c.dataset.day);
     const time = document.getElementById('g_time').value.trim();
+    const rawPrice = document.getElementById('g_price').value.trim();
+    const price = rawPrice==='' ? null : Number(rawPrice);
+    if(price!==null && (!Number.isFinite(price) || price<0)){ showToast('اكتب سعرًا صحيحًا'); return; }
+    const effectiveFrom = ymKey();
     if(existing){
-      Object.assign(existing, {name, days, time});
+      const oldPrice = groupPriceForYm(existing, effectiveFrom);
+      Object.assign(existing, {name, days, time, monthlyPrice:price});
+      existing.priceHistory = Array.isArray(existing.priceHistory) ? existing.priceHistory : [];
+      if(price===null){
+        existing.priceHistory = existing.priceHistory.filter(x=>x.effectiveFrom!==effectiveFrom);
+      }else if(oldPrice!==price){
+        existing.priceHistory = existing.priceHistory.filter(x=>x.effectiveFrom!==effectiveFrom);
+        existing.priceHistory.push({effectiveFrom, price});
+        existing.priceHistory.sort((a,b)=>a.effectiveFrom.localeCompare(b.effectiveFrom));
+      }
     }else{
-      GROUPS.push({ id: uid('g'), name, days, time, createdAt: new Date().toISOString() });
+      GROUPS.push({ id: uid('g'), name, days, time, monthlyPrice:price,
+        priceHistory:price===null?[]:[{effectiveFrom,price}], createdAt: new Date().toISOString() });
     }
     await saveData();
     ov.remove();
@@ -1744,7 +1803,8 @@ function renderScanResultCard(s,justRegistered){
   if(currentPaid){payHtml=`<span class="pill paid">دفع شهر ${curNum} ✓</span>${!prevPaid?`<div style="margin-top:7px;"><span class="pill unpaid">لم يتم دفع شهر ${prevNum}</span></div>`:''}`;}
   else if(prevPaid){payHtml=`<div style="display:flex;flex-direction:column;gap:8px;"><span class="pill paid" style="width:max-content;">دفع شهر ${prevNum} ✓</span><button class="btn gold" id="payCurrentBtn">💳 دفع الشهر الحالي (${curNum})</button></div>`;}
   else{payHtml=`<div style="display:flex;flex-direction:column;gap:8px;"><span class="pill unpaid" style="width:max-content;">لم يتم دفع شهر ${prevNum}</span><div class="sr-actions" style="margin-top:0;"><button class="btn gold" id="payCurrentBtn">💳 دفع الشهر الحالي (${curNum})</button><button class="btn outline" id="payPreviousBtn">💳 دفع الشهر السابق (${prevNum})</button></div></div>`;}
-  box.innerHTML=`<div class="card scan-result-card"><div class="sr-head"><div><p class="sr-name">✔ ${escapeHtml(s.name)}</p><div style="color:var(--ink-soft);font-size:12px;">${justRegistered?'تم تسجيل حضور اليوم':'الطالب مسجّل حضور اليوم بالفعل'}</div><div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${lastHtml}</div></div><div>${payHtml}</div></div><div class="info-grid" style="margin-top:12px;"><div class="info-item"><div class="k">تليفون الطالب</div><div class="v">${escapeHtml(s.phone||'—')}</div></div><div class="info-item"><div class="k">تليفون ولي الأمر</div><div class="v">${escapeHtml(s.parentPhone||'—')}</div></div><div class="info-item"><div class="k">الاشتراك الشهري</div><div class="v">${s.fee||0} ج.م</div></div></div><div class="sr-actions"><button class="btn outline" id="editFromScanBtn">✎ تعديل بيانات</button><button class="btn outline" id="fullProfileBtn">📅 السجل الكامل</button></div><div class="quick-pay-hints">اختصارات الدفع: <kbd>F2</kbd> دفع الشهر الحالي · <kbd>F3</kbd> دفع سريع · <kbd>F4</kbd> سجل المدفوعات</div></div>`;
+  const group=getGroup(s.groupId), currentPrice=studentPriceForYm(s,currentYm);
+  box.innerHTML=`<div class="card scan-result-card"><div class="sr-head"><div><p class="sr-name">✔ ${escapeHtml(s.name)}</p><div style="color:var(--ink-soft);font-size:12px;">${justRegistered?'تم تسجيل حضور اليوم':'الطالب مسجّل حضور اليوم بالفعل'}</div><div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${lastHtml}</div></div><div>${payHtml}</div></div><div class="info-grid" style="margin-top:12px;"><div class="info-item"><div class="k">تليفون الطالب</div><div class="v">${escapeHtml(s.phone||'—')}</div></div><div class="info-item"><div class="k">تليفون ولي الأمر</div><div class="v">${escapeHtml(s.parentPhone||'—')}</div></div><div class="info-item"><div class="k">المجموعة / الاشتراك</div><div class="v">${escapeHtml(group?.name||'بدون مجموعة')} — ${formatPrice(currentPrice)}</div></div></div><div class="sr-actions"><button class="btn outline" id="editFromScanBtn">✎ تعديل بيانات</button><button class="btn outline" id="fullProfileBtn">📅 السجل الكامل</button></div><div class="quick-pay-hints">اختصارات الدفع: <kbd>Shift+Enter</kbd> الشهر الحالي · <kbd>Shift+Backspace</kbd> شهر سابق · <kbd>Shift+P</kbd> Quick Payment · <kbd>Esc</kbd> إلغاء</div></div>`;
   function recordPayment(ym){
     openPaymentModal(s, ym, ()=>{ renderScanResultCard(s,false); renderGroupStudentList(); renderGroupStats(); renderGroupPayments(); });
   }
@@ -2465,8 +2525,10 @@ function payInfo(s, ym){
   const entries = payEntries(pay);
   const received = entries.reduce((a,e)=>a+(Number(e.amount)||0), 0);
   const exempt = !!(pay && pay.exempt);
-  const due = (pay && pay.due!=null && pay.due!=='') ? (Number(pay.due)||0) : (Number(s.fee)||0);
   const legacyPaid = !!(pay && pay.paid && !Array.isArray(pay.entries));
+  const calculatedDue = studentPriceForYm(s, ym);
+  const due = (pay && pay.due!=null && pay.due!=='') ? (Number(pay.due)||0)
+    : (legacyPaid && Number(pay.amount)>0 ? Number(pay.amount) : (calculatedDue==null ? 0 : calculatedDue));
   const settled = exempt || legacyPaid || (due>0 ? received>=due : received>0);
   const dates = entries.map(e=>e.date).filter(Boolean).sort();
   return { rec:!!pay, entries, received, due, exempt, settled, partial:(!settled && received>0),
@@ -2500,7 +2562,7 @@ function openPaymentModal(s, ym, onDone){
   const ov = document.createElement('div'); ov.className = 'overlay payment-record-overlay';
   document.body.appendChild(ov);
   ov.addEventListener('click', e=>{ if(e.target===ov) ov.remove(); });
-  const getRec = ()=>{ if(!s.payments[ym]) s.payments[ym] = { paid:false, amount:0, date:'', due:Number(s.fee)||0, entries:[] }; return s.payments[ym]; };
+  const getRec = ()=>{ if(!s.payments[ym]) s.payments[ym] = { paid:false, amount:0, date:'', due:studentPriceForYm(s,ym)||0, entries:[] }; return s.payments[ym]; };
   async function commit(msg){
     syncPayRecord(s, ym);
     await saveData();
@@ -3695,7 +3757,7 @@ document.getElementById('settingsBtn').onclick = ()=>{
       if(Array.isArray(parsed)){
         DATA = parsed; GROUPS = []; ACTIVE_SESSION = null; SESSIONS = [];
       }else if(parsed && Array.isArray(parsed.students)){
-        DATA = parsed.students; GROUPS = Array.isArray(parsed.groups) ? parsed.groups : []; ACTIVE_SESSION = parsed.activeSession || null;
+        DATA = parsed.students; GROUPS = Array.isArray(parsed.groups) ? parsed.groups.map(normalizeGroup).filter(Boolean) : []; ACTIVE_SESSION = parsed.activeSession || null;
         SESSIONS = Array.isArray(parsed.sessions) ? parsed.sessions.map(normalizeSessionRecord).filter(Boolean) : [];
         if(parsed.settings && typeof parsed.settings==='object') SETTINGS = Object.assign({...DEFAULT_SETTINGS}, parsed.settings);
       }else{ showToast('ملف غير صالح'); return; }
@@ -3747,7 +3809,7 @@ function showQuickPaymentConfirm(s, ym){
   if(QUICK_PAYMENT_OVERLAY) return;
   const info=payInfo(s,ym);
   if(info.settled){ showToast(`الطالب ${s.name} دفع ${ymLabel(ym)} بالفعل`); return; }
-  const amount=info.remaining>0 ? info.remaining : (Number(s.fee)||0);
+  const amount=info.remaining>0 ? info.remaining : studentPriceForYm(s,ym);
   if(!(amount>0)){ showToast('لا يوجد مبلغ مستحق لهذا الشهر — راجع قيمة الاشتراك'); return; }
   const g=getGroup(s.groupId);
   const ov=document.createElement('div');
@@ -3778,7 +3840,8 @@ function showQuickPaymentConfirm(s, ym){
     if(ACTIVE_STUDENT_ID!==s.id || !DATA.some(x=>x.id===s.id)){ showToast('تغير الطالب النشط — أعد مسح الكارت'); closeQuickPayment(); return; }
     const latest=payInfo(s,ym);
     if(latest.settled){ showToast('الطالب قام بالدفع لهذا الشهر بالفعل'); closeQuickPayment(); return; }
-    const due=latest.due>0?latest.due:(Number(s.fee)||0);
+    const due=latest.due>0?latest.due:studentPriceForYm(s,ym);
+    if(!(due>0)){ QUICK_PAYMENT_BUSY=false; closeQuickPayment(); showToast('لا يوجد سعر محدد لهذا الشهر'); return; }
     const remaining=latest.remaining>0?latest.remaining:due;
     if(!(remaining>0)){ showToast('لا يوجد مبلغ مستحق للتسجيل'); closeQuickPayment(); return; }
     QUICK_PAYMENT_BUSY=true;
@@ -3799,6 +3862,33 @@ function showQuickPaymentConfirm(s, ym){
     showToast(`تم تسجيل دفع ${ymLabel(ym)} للطالب ${s.name} بنجاح ✔`);
   };
 }
+function openPreviousPaymentMenu(s){
+  if(document.querySelector('.overlay')){ showToast('اقفل النافذة المفتوحة الأول'); return; }
+  const current=paymentYmOffset(0);
+  const months=Array.from({length:36},(_,i)=>ymAdd(current,-i-1))
+    .filter(ym=>!payInfo(s,ym).settled);
+  const g=getGroup(s.groupId);
+  const ov=document.createElement('div'); ov.className='overlay quick-payment-overlay';
+  ov.innerHTML=`<div class="modal quick-payment-modal" role="dialog" aria-modal="true">
+    <div class="modal-head"><h3>💳 دفع شهر سابق</h3><button class="close" id="previousClose">×</button></div>
+    <div class="quick-pay-student"><b>${escapeHtml(s.name)}</b><span>${escapeHtml(g?.name||'بدون مجموعة')}</span></div>
+    <p class="scan-hint">اختار شهرًا سابقًا غير مدفوع. السعر المعروض هو السعر التاريخي لذلك الشهر.</p>
+    <div class="quick-history-list">${months.length ? months.map(ym=>{
+      const i=payInfo(s,ym), price=studentPriceForYm(s,ym);
+      return `<button class="btn outline previous-month-choice" data-month="${ym}" style="display:flex;justify-content:space-between;text-align:right;">
+        <span>${escapeHtml(ymLabel(ym))}</span><b>${price==null?'السعر غير محدد':formatPrice(i.remaining||price)}</b></button>`;
+    }).join('') : '<div class="empty">لا توجد شهور سابقة غير مدفوعة.</div>'}</div>
+    <div class="modal-actions"><button class="btn outline" id="previousCancel">إغلاق <kbd>Esc</kbd></button></div>
+  </div>`;
+  document.body.appendChild(ov); QUICK_PAYMENT_OVERLAY=ov;
+  const close=()=>closeQuickPayment();
+  ov.querySelector('#previousClose').onclick=close;
+  ov.querySelector('#previousCancel').onclick=close;
+  ov.addEventListener('click',e=>{if(e.target===ov) close();});
+  ov.querySelectorAll('.previous-month-choice').forEach(btn=>btn.onclick=()=>{
+    const ym=btn.dataset.month; close(); showQuickPaymentConfirm(s,ym);
+  });
+}
 function openQuickPaymentMenu(){
   const s=activeStudentForPayment(); if(!s) return;
   if(document.querySelector('.overlay')){ showToast('اقفل النافذة المفتوحة الأول'); return; }
@@ -3812,14 +3902,14 @@ function openQuickPaymentMenu(){
       <div class="modal-head"><h3>💳 Quick Payment</h3><button class="close" id="quickMenuClose">×</button></div>
       <div class="quick-pay-student"><b>${escapeHtml(s.name)}</b><span>${escapeHtml(g?.name||'بدون مجموعة')}</span></div>
       <div class="quick-pay-menu">
-        <button class="btn gold" id="quickCurrent">دفع الشهر الحالي <kbd>F2</kbd><small>${ymLabel(current)}</small></button>
-        <button class="btn outline" id="quickPrevious">دفع شهر سابق <small>${ymLabel(previous)}</small></button>
+        <button class="btn gold" id="quickCurrent">دفع الشهر الحالي<small>${ymLabel(current)} — ${formatPrice(studentPriceForYm(s,current))}</small></button>
+        <button class="btn outline" id="quickPrevious">دفع شهر سابق<small>اختيار من الشهور غير المدفوعة</small></button>
       </div>
       <div class="field"><label for="quickMonthSelect">اختيار شهر معين</label>
         <select id="quickMonthSelect">${monthOptions.map(m=>`<option value="${m}">${ymLabel(m)}</option>`).join('')}</select>
       </div>
       <div class="modal-actions">
-        <button class="btn outline" id="quickHistory">سجل المدفوعات <kbd>F4</kbd></button>
+        <button class="btn outline" id="quickHistory">سجل المدفوعات</button>
         <button class="btn outline" id="quickMenuCancel">إغلاق <kbd>Esc</kbd></button>
       </div>
     </div>`;
@@ -3829,7 +3919,7 @@ function openQuickPaymentMenu(){
   ov.querySelector('#quickMenuCancel').onclick=close;
   ov.addEventListener('click',e=>{if(e.target===ov) close();});
   ov.querySelector('#quickCurrent').onclick=()=>{close();showQuickPaymentConfirm(s,current);};
-  ov.querySelector('#quickPrevious').onclick=()=>{close();showQuickPaymentConfirm(s,previous);};
+  ov.querySelector('#quickPrevious').onclick=()=>{close();openPreviousPaymentMenu(s);};
   ov.querySelector('#quickMonthSelect').onchange=e=>{
     const ym=e.target.value; close(); showQuickPaymentConfirm(s,ym);
   };
@@ -3876,16 +3966,16 @@ function installPaymentKeyboardShortcuts(){
       if(!QUICK_PAYMENT_BUSY) QUICK_PAYMENT_OVERLAY.querySelector('#quickPayConfirm').click();
       return;
     }
-    if(!['F2','F3','F4'].includes(e.key) || e.repeat) return;
-    // لا نسرق الاختصارات من نوافذ النظام الأخرى؛ لكنها تعمل حتى لو التركيز داخل input أو search.
+    if(e.repeat || !e.shiftKey) return;
+    const key=e.key.toLowerCase();
+    if(!['enter','backspace','p'].includes(key)) return;
+    // الاختصارات عالمية وتعمل داخل حقول الإدخال، لكن لا تتكرر مع ضغط الزر أو الاحتفاظ به.
     if(document.querySelector('.overlay')) return;
     e.preventDefault();e.stopPropagation();
-    if(e.key==='F2'){
-      const s=activeStudentForPayment(); if(s) showQuickPaymentConfirm(s,paymentYmOffset(0));
-    }else if(e.key==='F3') openQuickPaymentMenu();
-    else if(e.key==='F4'){
-      const s=activeStudentForPayment(); if(s) openStudentPaymentHistory(s);
-    }
+    const s=activeStudentForPayment(); if(!s) return;
+    if(key==='enter') showQuickPaymentConfirm(s,paymentYmOffset(0));
+    else if(key==='backspace') openPreviousPaymentMenu(s);
+    else openQuickPaymentMenu();
   },true);
 }
 installPaymentKeyboardShortcuts();
