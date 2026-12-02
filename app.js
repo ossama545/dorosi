@@ -756,7 +756,7 @@ function renderSessionView(){
     <div class="student-list" id="sessionPendingList"></div>`;
   document.getElementById('backToGroups').onclick=goBack;
   document.getElementById('addStudentBtn').onclick=()=>openStudentModal(null,'',ACTIVE_SESSION.groupIds[0]);
-  const scan=document.getElementById('scanInput'); scan.focus(); scan.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();const code=scan.value.trim();scan.value='';if(code){handleGroupScan(code);keepBarcodeFocus();}}});
+  const scan=document.getElementById('scanInput'); scan.focus(); scan.addEventListener('keydown',e=>{if(e.key==='Enter'){const code=scan.value.trim();scan.value='';if(code)handleGroupScan(code);}});
   document.getElementById('closeSessionBtn').onclick=closeActiveSession;
   initManualAttendance();
   renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList();
@@ -1038,10 +1038,9 @@ function renderGroupView(){
   scanInput.focus();
   scanInput.addEventListener('keydown', (e)=>{
     if(e.key==='Enter'){
-      e.preventDefault();
       const code = scanInput.value.trim();
       scanInput.value='';
-      if(code){ handleGroupScan(code); keepBarcodeFocus(); }
+      if(code) handleGroupScan(code);
     }
   });
 
@@ -1062,84 +1061,6 @@ function renderGroupStats(){
     <div class="stat"><div class="num" style="color:var(--green)">${paid}</div><div class="lbl">دفعوا هذا الشهر</div></div>
     <div class="stat"><div class="num" style="color:var(--red)">${members.length-paid}</div><div class="lbl">لم يدفعوا بعد</div></div>
   `;
-}
-
-/* ============ Barcode payment audio feedback ============
-   الصوت بيتولد محليًا بـ Web Audio API من غير ملفات خارجية.
-   أول ضغطة Enter من قارئ الباركود بتسمح للمتصفح بتشغيل الصوت. */
-let scanAudioContext = null;
-function playScanTone(type){
-  try{
-    // صوت رفض مخصص من ملف MP3 الذي اختاره المستخدم.
-    if(type === 'unpaid'){
-      const audio = window.__scanRejectAudio || (window.__scanRejectAudio = new Audio('payment-rejected.mp3'));
-      audio.pause();
-      audio.currentTime = 0;
-      audio.volume = 1;
-      const playback = audio.play();
-      if(playback && typeof playback.catch === 'function'){
-        playback.catch(err => console.warn('رفض تشغيل صوت التنبيه:', err));
-      }
-      return;
-    }
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if(!AudioCtx) return;
-    if(!scanAudioContext) scanAudioContext = new AudioCtx();
-    const ctx = scanAudioContext;
-    const scheduleTones = ()=>{
-      const now = ctx.currentTime + 0.02;
-      if(type === 'unpaid'){
-        // نغمة رفض قوية: ثلاث نبضات حادة ومتدرجة، بطبقتين صوتيتين.
-        // استخدام square/sawtooth يجعلها أوضح من الـ sine الهادئ السابق.
-        const pattern = [
-          {t:0, d:.19, f1:330, f2:247},
-          {t:.27, d:.19, f1:277, f2:208},
-          {t:.54, d:.24, f1:220, f2:165}
-        ];
-        pattern.forEach(p=>{
-          [
-            {freq:p.f1, type:'square', level:.24},
-            {freq:p.f2, type:'sawtooth', level:.12}
-          ].forEach(layer=>{
-            const osc = ctx.createOscillator();
-            const gain = ctx.createGain();
-            const filter = ctx.createBiquadFilter();
-            osc.type = layer.type;
-            osc.frequency.setValueAtTime(layer.freq, now+p.t);
-            filter.type = 'lowpass';
-            filter.frequency.setValueAtTime(1500, now+p.t);
-            gain.gain.setValueAtTime(0.0001, now+p.t);
-            gain.gain.exponentialRampToValueAtTime(layer.level, now+p.t+.012);
-            gain.gain.setValueAtTime(layer.level, now+p.t+p.d-.035);
-            gain.gain.exponentialRampToValueAtTime(0.0001, now+p.t+p.d);
-            osc.connect(filter); filter.connect(gain); gain.connect(ctx.destination);
-            osc.start(now+p.t); osc.stop(now+p.t+p.d+.015);
-          });
-        });
-      }else{
-        // قبول هادئ ومختلف بوضوح عن إنذار عدم السداد.
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(880, now);
-        osc.frequency.setValueAtTime(1040, now+.09);
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.exponentialRampToValueAtTime(.10, now+.012);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now+.20);
-        osc.connect(gain); gain.connect(ctx.destination);
-        osc.start(now); osc.stop(now+.22);
-      }
-    };
-    if(ctx.state === 'suspended') ctx.resume().then(scheduleTones).catch(()=>{});
-    else scheduleTones();
-  }catch(err){ console.warn('scan audio unavailable:', err); }
-}
-
-function keepBarcodeFocus(){
-  const scan = document.getElementById('scanInput');
-  if(!scan || document.querySelector('.overlay')) return;
-  // نعيد التركيز بعد انتهاء تحديث واجهة نتيجة المسح، من غير لمس أي نافذة أخرى.
-  requestAnimationFrame(()=>{ if(scan.isConnected && !document.querySelector('.overlay')) scan.focus({preventScroll:true}); });
 }
 
 function handleGroupScan(code){
@@ -1164,9 +1085,6 @@ function handleGroupScan(code){
     document.getElementById('viewAnywayBtn').onclick=()=>openProfile(s.id); return;
   }
   const alreadyPresent=(s.attendance||{})[todayKey()] === 'present';
-  const scanYm = ymKey();
-  const scanPayment = payInfo(s, scanYm); // يحسب الدفعات الجزئية والإعفاء والسجلات القديمة بدقة
-  playScanTone(scanPayment.settled ? 'paid' : 'unpaid');
   setActiveStudent(s);   // الطالب النشط = آخر طالب اتعرّف عليه بمسح RFID ناجح (بيتربط بيه الدفع السريع)
   markPresentToday(s);
   if(IN_SESSION_UI && ACTIVE_SESSION && !sessionScanOrder.includes(s.id)) sessionScanOrder.unshift(s.id);
@@ -1778,9 +1696,7 @@ function renderScanResultCard(s,justRegistered){
   const box=document.getElementById('scanResult');
   const currentYm=paymentYmOffset(0), prevYm=paymentYmOffset(-1);
   const currentPay=s.payments?.[currentYm]; const prevPay=s.payments?.[prevYm];
-  const currentPaid=payInfo(s,currentYm).settled, prevPaid=payInfo(s,prevYm).settled;
-  const currentPaymentInfo=payInfo(s,currentYm);
-  const paymentWarningHtml=currentPaid ? '' : `<div class="scan-payment-alert" role="status" aria-live="polite"><strong>⚠ تنبيه: الطالب لم يسدد اشتراك الشهر الحالي</strong><span>${currentPaymentInfo.partial ? `مدفوع ${currentPaymentInfo.received.toLocaleString('ar-EG')} من ${currentPaymentInfo.due.toLocaleString('ar-EG')} جنيه — المتبقي ${currentPaymentInfo.remaining.toLocaleString('ar-EG')} جنيه` : 'لم يتم تسجيل أي دفعة لهذا الشهر'}</span></div>`;
+  const currentPaid=!!(currentPay&&currentPay.paid), prevPaid=!!(prevPay&&prevPay.paid);
   const curNum=ymParts(currentYm).month, prevNum=ymParts(prevYm).month;
   const last=getLastSessionInfo(s);
   const lastHtml=!last?`<span class="pill warn">لا يوجد حصص سابقة</span>`:`<span class="pill ${last.status==='present'?'paid':'unpaid'}">${last.status==='present'?'✔ حاضر الحصة اللي فاتت':'✘ غايب الحصة اللي فاتت'} (${escapeHtml(last.date)})</span>`;
@@ -1788,7 +1704,7 @@ function renderScanResultCard(s,justRegistered){
   if(currentPaid){payHtml=`<span class="pill paid">دفع شهر ${curNum} ✓</span>${!prevPaid?`<div style="margin-top:7px;"><span class="pill unpaid">لم يتم دفع شهر ${prevNum}</span></div>`:''}`;}
   else if(prevPaid){payHtml=`<div style="display:flex;flex-direction:column;gap:8px;"><span class="pill paid" style="width:max-content;">دفع شهر ${prevNum} ✓</span><button class="btn gold" id="payCurrentBtn">💳 دفع الشهر الحالي (${curNum})</button></div>`;}
   else{payHtml=`<div style="display:flex;flex-direction:column;gap:8px;"><span class="pill unpaid" style="width:max-content;">لم يتم دفع شهر ${prevNum}</span><div class="sr-actions" style="margin-top:0;"><button class="btn gold" id="payCurrentBtn">💳 دفع الشهر الحالي (${curNum})</button><button class="btn outline" id="payPreviousBtn">💳 دفع الشهر السابق (${prevNum})</button></div></div>`;}
-  box.innerHTML=`${paymentWarningHtml}<div class="card scan-result-card ${currentPaid?'':'miss'}"><div class="sr-head"><div><p class="sr-name">${currentPaid?'✔':'⚠'} ${escapeHtml(s.name)}</p><div style="color:var(--ink-soft);font-size:12px;">${justRegistered?'تم تسجيل حضور اليوم':'الطالب مسجّل حضور اليوم بالفعل'}</div><div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${lastHtml}</div></div><div>${payHtml}</div></div><div class="info-grid" style="margin-top:12px;"><div class="info-item"><div class="k">تليفون الطالب</div><div class="v">${escapeHtml(s.phone||'—')}</div></div><div class="info-item"><div class="k">تليفون ولي الأمر</div><div class="v">${escapeHtml(s.parentPhone||'—')}</div></div><div class="info-item"><div class="k">الاشتراك الشهري${getGroup(s.groupId)?` — ${escapeHtml(getGroup(s.groupId).name)}`:''}</div><div class="v">${feeDisplayHtml(s, currentYm)}</div></div></div><div class="sr-hint">⌨ <span class="kbd">Shift</span>+<span class="kbd">Enter</span> دفع الشهر الحالي · <span class="kbd">Shift</span>+<span class="kbd">M</span> شهر سابق · <span class="kbd">Shift</span>+<span class="kbd">P</span> دفع سريع · <span class="kbd">Esc</span> إلغاء</div><div class="sr-actions"><button class="btn outline" id="editFromScanBtn">✎ تعديل بيانات</button><button class="btn outline" id="fullProfileBtn">📅 السجل الكامل</button></div></div>`;
+  box.innerHTML=`<div class="card scan-result-card"><div class="sr-head"><div><p class="sr-name">✔ ${escapeHtml(s.name)}</p><div style="color:var(--ink-soft);font-size:12px;">${justRegistered?'تم تسجيل حضور اليوم':'الطالب مسجّل حضور اليوم بالفعل'}</div><div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${lastHtml}</div></div><div>${payHtml}</div></div><div class="info-grid" style="margin-top:12px;"><div class="info-item"><div class="k">تليفون الطالب</div><div class="v">${escapeHtml(s.phone||'—')}</div></div><div class="info-item"><div class="k">تليفون ولي الأمر</div><div class="v">${escapeHtml(s.parentPhone||'—')}</div></div><div class="info-item"><div class="k">الاشتراك الشهري${getGroup(s.groupId)?` — ${escapeHtml(getGroup(s.groupId).name)}`:''}</div><div class="v">${feeDisplayHtml(s, currentYm)}</div></div></div><div class="sr-hint">⌨ <span class="kbd">Shift</span>+<span class="kbd">Enter</span> دفع الشهر الحالي · <span class="kbd">Shift</span>+<span class="kbd">M</span> شهر سابق · <span class="kbd">Shift</span>+<span class="kbd">P</span> دفع سريع · <span class="kbd">Esc</span> إلغاء</div><div class="sr-actions"><button class="btn outline" id="editFromScanBtn">✎ تعديل بيانات</button><button class="btn outline" id="fullProfileBtn">📅 السجل الكامل</button></div></div>`;
   function recordPayment(ym){
     openPaymentModal(s, ym, ()=>{ renderScanResultCard(s,false); renderGroupStudentList(); renderGroupStats(); renderGroupPayments(); });
   }
