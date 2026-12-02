@@ -1070,6 +1070,18 @@ function renderGroupStats(){
 let scanAudioContext = null;
 function playScanTone(type){
   try{
+    // صوت رفض مخصص من ملف MP3 الذي اختاره المستخدم.
+    if(type === 'unpaid'){
+      const audio = window.__scanRejectAudio || (window.__scanRejectAudio = new Audio('payment-rejected.mp3'));
+      audio.pause();
+      audio.currentTime = 0;
+      audio.volume = 1;
+      const playback = audio.play();
+      if(playback && typeof playback.catch === 'function'){
+        playback.catch(err => console.warn('رفض تشغيل صوت التنبيه:', err));
+      }
+      return;
+    }
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if(!AudioCtx) return;
     if(!scanAudioContext) scanAudioContext = new AudioCtx();
