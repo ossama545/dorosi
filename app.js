@@ -1075,21 +1075,48 @@ function playScanTone(type){
     if(!scanAudioContext) scanAudioContext = new AudioCtx();
     const ctx = scanAudioContext;
     const scheduleTones = ()=>{
-      const now = ctx.currentTime + 0.015;
-      const tones = type === 'unpaid'
-        ? [{f:880,t:0,d:.16},{f:620,t:.22,d:.19}]
-        : [{f:740,t:0,d:.10}];
-      tones.forEach(t=>{
+      const now = ctx.currentTime + 0.02;
+      if(type === 'unpaid'){
+        // نغمة رفض قوية: ثلاث نبضات حادة ومتدرجة، بطبقتين صوتيتين.
+        // استخدام square/sawtooth يجعلها أوضح من الـ sine الهادئ السابق.
+        const pattern = [
+          {t:0, d:.19, f1:330, f2:247},
+          {t:.27, d:.19, f1:277, f2:208},
+          {t:.54, d:.24, f1:220, f2:165}
+        ];
+        pattern.forEach(p=>{
+          [
+            {freq:p.f1, type:'square', level:.24},
+            {freq:p.f2, type:'sawtooth', level:.12}
+          ].forEach(layer=>{
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            const filter = ctx.createBiquadFilter();
+            osc.type = layer.type;
+            osc.frequency.setValueAtTime(layer.freq, now+p.t);
+            filter.type = 'lowpass';
+            filter.frequency.setValueAtTime(1500, now+p.t);
+            gain.gain.setValueAtTime(0.0001, now+p.t);
+            gain.gain.exponentialRampToValueAtTime(layer.level, now+p.t+.012);
+            gain.gain.setValueAtTime(layer.level, now+p.t+p.d-.035);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now+p.t+p.d);
+            osc.connect(filter); filter.connect(gain); gain.connect(ctx.destination);
+            osc.start(now+p.t); osc.stop(now+p.t+p.d+.015);
+          });
+        });
+      }else{
+        // قبول هادئ ومختلف بوضوح عن إنذار عدم السداد.
         const osc = ctx.createOscillator();
         const gain = ctx.createGain();
         osc.type = 'sine';
-        osc.frequency.setValueAtTime(t.f, now+t.t);
-        gain.gain.setValueAtTime(0.0001, now+t.t);
-        gain.gain.exponentialRampToValueAtTime(type==='unpaid' ? 0.20 : 0.075, now+t.t+0.012);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now+t.t+t.d);
+        osc.frequency.setValueAtTime(880, now);
+        osc.frequency.setValueAtTime(1040, now+.09);
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(.10, now+.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now+.20);
         osc.connect(gain); gain.connect(ctx.destination);
-        osc.start(now+t.t); osc.stop(now+t.t+t.d+0.02);
-      });
+        osc.start(now); osc.stop(now+.22);
+      }
     };
     if(ctx.state === 'suspended') ctx.resume().then(scheduleTones).catch(()=>{});
     else scheduleTones();
