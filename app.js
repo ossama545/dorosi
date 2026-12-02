@@ -498,6 +498,7 @@ function sessionLabel(rec){
 }
 function renderGroupsList(){
   renderDashboardStats();
+  renderPricingBox();
   const grid = document.getElementById('groupGrid');
   const pendingCount = SESSIONS.filter(x=>x.status==='pending').length;
   const startHtml = ACTIVE_SESSION ? `
@@ -529,6 +530,7 @@ function renderGroupsList(){
         <div>
           <div class="gname">${escapeHtml(g.name)}</div>
           <div class="gsched">${escapeHtml(groupLabel(g)) || 'بدون معاد محدد'}</div>
+          <div style="margin-top:5px;">${groupPriceBadge(g)}</div>
         </div>
       </div>
       <div class="gstats">
@@ -566,6 +568,7 @@ function openGroupModal(existing){
   const ov = document.createElement('div');
   ov.className='overlay';
   const selectedDays = existing ? (existing.days||[]) : [];
+  const curPrice = existing ? groupCurrentPrice(existing) : null;
   ov.innerHTML = `
     <div class="modal">
       <h3>${existing?'تعديل المجموعة':'مجموعة جديدة'}</h3>
@@ -576,6 +579,8 @@ function openGroupModal(existing){
         </div>
       </div>
       <div class="field"><label>الميعاد</label><input id="g_time" value="${existing?escapeHtml(existing.time||''):''}" placeholder="مثلاً: 6:00 مساءً"></div>
+      <div class="field"><label>سعر الاشتراك الشهري (جنيه)${existing&&curPrice==null?' — غير محدد حاليًا':''}</label><input id="g_price" type="number" min="0" step="0.01" value="${curPrice!=null?curPrice:''}" placeholder="مثلاً: 200"></div>
+      <div class="field" id="g_priceFromWrap" style="display:none;"><label>السعر الجديد يسري من شهر</label><input id="g_priceFrom" type="month" value="${ymKey()}"></div>
       <div class="modal-actions">
         ${existing?'<button class="btn danger" id="delGroupBtn">حذف المجموعة</button>':''}
         <button class="btn outline" id="cancelBtn">إلغاء</button>
@@ -587,6 +592,11 @@ function openGroupModal(existing){
   ov.querySelector('#cancelBtn').onclick = ()=> ov.remove();
   ov.querySelectorAll('.day-chip').forEach(chip=>{
     chip.onclick = ()=> chip.classList.toggle('active');
+  });
+  ov.querySelector('#g_price').addEventListener('input', ()=>{
+    const raw = ov.querySelector('#g_price').value.trim();
+    const changed = existing && raw!=='' && Number(raw)!==curPrice;
+    ov.querySelector('#g_priceFromWrap').style.display = changed ? '' : 'none';
   });
   if(existing){
     ov.querySelector('#delGroupBtn').onclick = async ()=>{
@@ -606,11 +616,20 @@ function openGroupModal(existing){
     if(!name){ showToast('اكتب اسم المجموعة'); return; }
     const days = Array.from(ov.querySelectorAll('.day-chip.active')).map(c=>c.dataset.day);
     const time = document.getElementById('g_time').value.trim();
+    const priceRaw = document.getElementById('g_price').value.trim();
+    const newPrice = priceRaw==='' ? null : Number(priceRaw);
+    if(newPrice!==null && (!Number.isFinite(newPrice) || newPrice<=0)){ showToast('سعر الاشتراك لازم يكون رقم أكبر من صفر'); return; }
+    const priceFrom = existing ? (document.getElementById('g_priceFrom').value || ymKey()) : ymKey();
+    if(existing && newPrice!==null && newPrice!==curPrice && !confirmPriceFrom(priceFrom)) return;
+    let grp;
     if(existing){
       Object.assign(existing, {name, days, time});
+      grp = existing;
     }else{
-      GROUPS.push({ id: uid('g'), name, days, time, createdAt: new Date().toISOString() });
+      grp = { id: uid('g'), name, days, time, createdAt: new Date().toISOString(), priceHistory: [] };
+      GROUPS.push(grp);
     }
+    if(newPrice!==null && newPrice!==curPrice) setGroupPrice(grp, newPrice, priceFrom);
     await saveData();
     ov.remove();
     showToast('تم الحفظ');
@@ -737,7 +756,7 @@ function renderSessionView(){
     <div class="student-list" id="sessionPendingList"></div>`;
   document.getElementById('backToGroups').onclick=goBack;
   document.getElementById('addStudentBtn').onclick=()=>openStudentModal(null,'',ACTIVE_SESSION.groupIds[0]);
-  const scan=document.getElementById('scanInput'); scan.focus(); scan.addEventListener('keydown',e=>{if(e.key==='Enter'){const code=scan.value.trim();scan.value='';if(code)handleGroupScan(code);}});
+  const scan=document.getElementById('scanInput'); scan.focus(); scan.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();const code=scan.value.trim();scan.value='';if(code){handleGroupScan(code);keepBarcodeFocus();}}});
   document.getElementById('closeSessionBtn').onclick=closeActiveSession;
   initManualAttendance();
   renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList();
@@ -909,12 +928,14 @@ function renderGroupView(){
       <div>
         <h2 style="margin:0 0 4px;">${escapeHtml(title)}</h2>
         <div style="color:var(--cyan); font-size:13px; font-family:'JetBrains Mono',monospace;">${escapeHtml(sched)}</div>
+        ${g?`<div style="margin-top:6px;">${groupPriceBadge(g)}</div>`:''}
       </div>
       ${g?`<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
         <button class="btn outline" id="gradesEntryBtn">📝 رصد درجات امتحان</button>
         <button class="btn outline" id="examResultsBtn">📤 تنزيل نتيجة امتحان</button>
         <button class="btn outline" id="exportGroupExcelBtn">📊 تصدير كشف Excel</button>
         <button class="btn outline" id="importStudentsBtn">⬆ استيراد طلاب من Excel</button>
+        <button class="btn outline" id="editPriceBtn">💵 سعر الاشتراك</button>
         <button class="btn outline" id="editGroupBtn">✎ تعديل المجموعة</button>
       </div>`:''}
     </div>
@@ -959,6 +980,7 @@ function renderGroupView(){
   document.getElementById('backToGroups').onclick = goBack;
   if(g){
     document.getElementById('editGroupBtn').onclick = ()=> openGroupModal(g);
+    document.getElementById('editPriceBtn').onclick = ()=> openGroupPriceModal(g, ()=>renderGroupView());
     document.getElementById('exportGroupExcelBtn').onclick = ()=> openExamExcelModal(g);
     document.getElementById('examResultsBtn').onclick = ()=> openExamResultsExportModal(g);
     document.getElementById('importStudentsBtn').onclick = ()=> openStudentsImportModal(g);
@@ -1016,9 +1038,10 @@ function renderGroupView(){
   scanInput.focus();
   scanInput.addEventListener('keydown', (e)=>{
     if(e.key==='Enter'){
+      e.preventDefault();
       const code = scanInput.value.trim();
       scanInput.value='';
-      if(code) handleGroupScan(code);
+      if(code){ handleGroupScan(code); keepBarcodeFocus(); }
     }
   });
 
@@ -1041,6 +1064,84 @@ function renderGroupStats(){
   `;
 }
 
+/* ============ Barcode payment audio feedback ============
+   الصوت بيتولد محليًا بـ Web Audio API من غير ملفات خارجية.
+   أول ضغطة Enter من قارئ الباركود بتسمح للمتصفح بتشغيل الصوت. */
+let scanAudioContext = null;
+function playScanTone(type){
+  try{
+    // صوت رفض مخصص من ملف MP3 الذي اختاره المستخدم.
+    if(type === 'unpaid'){
+      const audio = window.__scanRejectAudio || (window.__scanRejectAudio = new Audio('payment-rejected.mp3'));
+      audio.pause();
+      audio.currentTime = 0;
+      audio.volume = 1;
+      const playback = audio.play();
+      if(playback && typeof playback.catch === 'function'){
+        playback.catch(err => console.warn('رفض تشغيل صوت التنبيه:', err));
+      }
+      return;
+    }
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if(!AudioCtx) return;
+    if(!scanAudioContext) scanAudioContext = new AudioCtx();
+    const ctx = scanAudioContext;
+    const scheduleTones = ()=>{
+      const now = ctx.currentTime + 0.02;
+      if(type === 'unpaid'){
+        // نغمة رفض قوية: ثلاث نبضات حادة ومتدرجة، بطبقتين صوتيتين.
+        // استخدام square/sawtooth يجعلها أوضح من الـ sine الهادئ السابق.
+        const pattern = [
+          {t:0, d:.19, f1:330, f2:247},
+          {t:.27, d:.19, f1:277, f2:208},
+          {t:.54, d:.24, f1:220, f2:165}
+        ];
+        pattern.forEach(p=>{
+          [
+            {freq:p.f1, type:'square', level:.24},
+            {freq:p.f2, type:'sawtooth', level:.12}
+          ].forEach(layer=>{
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            const filter = ctx.createBiquadFilter();
+            osc.type = layer.type;
+            osc.frequency.setValueAtTime(layer.freq, now+p.t);
+            filter.type = 'lowpass';
+            filter.frequency.setValueAtTime(1500, now+p.t);
+            gain.gain.setValueAtTime(0.0001, now+p.t);
+            gain.gain.exponentialRampToValueAtTime(layer.level, now+p.t+.012);
+            gain.gain.setValueAtTime(layer.level, now+p.t+p.d-.035);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now+p.t+p.d);
+            osc.connect(filter); filter.connect(gain); gain.connect(ctx.destination);
+            osc.start(now+p.t); osc.stop(now+p.t+p.d+.015);
+          });
+        });
+      }else{
+        // قبول هادئ ومختلف بوضوح عن إنذار عدم السداد.
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(880, now);
+        osc.frequency.setValueAtTime(1040, now+.09);
+        gain.gain.setValueAtTime(0.0001, now);
+        gain.gain.exponentialRampToValueAtTime(.10, now+.012);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now+.20);
+        osc.connect(gain); gain.connect(ctx.destination);
+        osc.start(now); osc.stop(now+.22);
+      }
+    };
+    if(ctx.state === 'suspended') ctx.resume().then(scheduleTones).catch(()=>{});
+    else scheduleTones();
+  }catch(err){ console.warn('scan audio unavailable:', err); }
+}
+
+function keepBarcodeFocus(){
+  const scan = document.getElementById('scanInput');
+  if(!scan || document.querySelector('.overlay')) return;
+  // نعيد التركيز بعد انتهاء تحديث واجهة نتيجة المسح، من غير لمس أي نافذة أخرى.
+  requestAnimationFrame(()=>{ if(scan.isConnected && !document.querySelector('.overlay')) scan.focus({preventScroll:true}); });
+}
+
 function handleGroupScan(code){
   const box=document.getElementById('scanResult'); const s=DATA.find(x=>x.barcode===code);
   if(!s){
@@ -1059,10 +1160,14 @@ function handleGroupScan(code){
   }
   if(!IN_SESSION_UI && s.groupId!==currentGroupId){
     const other=getGroup(s.groupId); box.innerHTML=`<div class="card scan-result-card warn"><p>⚠ الطالب <b>${escapeHtml(s.name)}</b> مسجّل في مجموعة تانية${other?(': '+escapeHtml(other.name)):''}.</p><div class="sr-actions"><button class="btn gold" id="moveHereBtn">انقله لهذه المجموعة وسجّل حضوره</button><button class="btn outline" id="viewAnywayBtn">عرض بياناته فقط</button></div></div>`;
-    document.getElementById('moveHereBtn').onclick=async()=>{s.groupId=currentGroupId;markPresentToday(s);await saveData();renderScanResultCard(s,true);renderGroupStudentList();renderGroupStats();};
+    document.getElementById('moveHereBtn').onclick=async()=>{s.groupId=currentGroupId;markPresentToday(s);setActiveStudent(s);await saveData();renderScanResultCard(s,true);renderGroupStudentList();renderGroupStats();};
     document.getElementById('viewAnywayBtn').onclick=()=>openProfile(s.id); return;
   }
   const alreadyPresent=(s.attendance||{})[todayKey()] === 'present';
+  const scanYm = ymKey();
+  const scanPayment = payInfo(s, scanYm); // يحسب الدفعات الجزئية والإعفاء والسجلات القديمة بدقة
+  playScanTone(scanPayment.settled ? 'paid' : 'unpaid');
+  setActiveStudent(s);   // الطالب النشط = آخر طالب اتعرّف عليه بمسح RFID ناجح (بيتربط بيه الدفع السريع)
   markPresentToday(s);
   if(IN_SESSION_UI && ACTIVE_SESSION && !sessionScanOrder.includes(s.id)) sessionScanOrder.unshift(s.id);
   saveData();
@@ -1673,7 +1778,9 @@ function renderScanResultCard(s,justRegistered){
   const box=document.getElementById('scanResult');
   const currentYm=paymentYmOffset(0), prevYm=paymentYmOffset(-1);
   const currentPay=s.payments?.[currentYm]; const prevPay=s.payments?.[prevYm];
-  const currentPaid=!!(currentPay&&currentPay.paid), prevPaid=!!(prevPay&&prevPay.paid);
+  const currentPaid=payInfo(s,currentYm).settled, prevPaid=payInfo(s,prevYm).settled;
+  const currentPaymentInfo=payInfo(s,currentYm);
+  const paymentWarningHtml=currentPaid ? '' : `<div class="scan-payment-alert" role="status" aria-live="polite"><strong>⚠ تنبيه: الطالب لم يسدد اشتراك الشهر الحالي</strong><span>${currentPaymentInfo.partial ? `مدفوع ${currentPaymentInfo.received.toLocaleString('ar-EG')} من ${currentPaymentInfo.due.toLocaleString('ar-EG')} جنيه — المتبقي ${currentPaymentInfo.remaining.toLocaleString('ar-EG')} جنيه` : 'لم يتم تسجيل أي دفعة لهذا الشهر'}</span></div>`;
   const curNum=ymParts(currentYm).month, prevNum=ymParts(prevYm).month;
   const last=getLastSessionInfo(s);
   const lastHtml=!last?`<span class="pill warn">لا يوجد حصص سابقة</span>`:`<span class="pill ${last.status==='present'?'paid':'unpaid'}">${last.status==='present'?'✔ حاضر الحصة اللي فاتت':'✘ غايب الحصة اللي فاتت'} (${escapeHtml(last.date)})</span>`;
@@ -1681,7 +1788,7 @@ function renderScanResultCard(s,justRegistered){
   if(currentPaid){payHtml=`<span class="pill paid">دفع شهر ${curNum} ✓</span>${!prevPaid?`<div style="margin-top:7px;"><span class="pill unpaid">لم يتم دفع شهر ${prevNum}</span></div>`:''}`;}
   else if(prevPaid){payHtml=`<div style="display:flex;flex-direction:column;gap:8px;"><span class="pill paid" style="width:max-content;">دفع شهر ${prevNum} ✓</span><button class="btn gold" id="payCurrentBtn">💳 دفع الشهر الحالي (${curNum})</button></div>`;}
   else{payHtml=`<div style="display:flex;flex-direction:column;gap:8px;"><span class="pill unpaid" style="width:max-content;">لم يتم دفع شهر ${prevNum}</span><div class="sr-actions" style="margin-top:0;"><button class="btn gold" id="payCurrentBtn">💳 دفع الشهر الحالي (${curNum})</button><button class="btn outline" id="payPreviousBtn">💳 دفع الشهر السابق (${prevNum})</button></div></div>`;}
-  box.innerHTML=`<div class="card scan-result-card"><div class="sr-head"><div><p class="sr-name">✔ ${escapeHtml(s.name)}</p><div style="color:var(--ink-soft);font-size:12px;">${justRegistered?'تم تسجيل حضور اليوم':'الطالب مسجّل حضور اليوم بالفعل'}</div><div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${lastHtml}</div></div><div>${payHtml}</div></div><div class="info-grid" style="margin-top:12px;"><div class="info-item"><div class="k">تليفون الطالب</div><div class="v">${escapeHtml(s.phone||'—')}</div></div><div class="info-item"><div class="k">تليفون ولي الأمر</div><div class="v">${escapeHtml(s.parentPhone||'—')}</div></div><div class="info-item"><div class="k">الاشتراك الشهري</div><div class="v">${s.fee||0} ج.م</div></div></div><div class="sr-actions"><button class="btn outline" id="editFromScanBtn">✎ تعديل بيانات</button><button class="btn outline" id="fullProfileBtn">📅 السجل الكامل</button></div></div>`;
+  box.innerHTML=`${paymentWarningHtml}<div class="card scan-result-card ${currentPaid?'':'miss'}"><div class="sr-head"><div><p class="sr-name">${currentPaid?'✔':'⚠'} ${escapeHtml(s.name)}</p><div style="color:var(--ink-soft);font-size:12px;">${justRegistered?'تم تسجيل حضور اليوم':'الطالب مسجّل حضور اليوم بالفعل'}</div><div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${lastHtml}</div></div><div>${payHtml}</div></div><div class="info-grid" style="margin-top:12px;"><div class="info-item"><div class="k">تليفون الطالب</div><div class="v">${escapeHtml(s.phone||'—')}</div></div><div class="info-item"><div class="k">تليفون ولي الأمر</div><div class="v">${escapeHtml(s.parentPhone||'—')}</div></div><div class="info-item"><div class="k">الاشتراك الشهري${getGroup(s.groupId)?` — ${escapeHtml(getGroup(s.groupId).name)}`:''}</div><div class="v">${feeDisplayHtml(s, currentYm)}</div></div></div><div class="sr-hint">⌨ <span class="kbd">Shift</span>+<span class="kbd">Enter</span> دفع الشهر الحالي · <span class="kbd">Shift</span>+<span class="kbd">M</span> شهر سابق · <span class="kbd">Shift</span>+<span class="kbd">P</span> دفع سريع · <span class="kbd">Esc</span> إلغاء</div><div class="sr-actions"><button class="btn outline" id="editFromScanBtn">✎ تعديل بيانات</button><button class="btn outline" id="fullProfileBtn">📅 السجل الكامل</button></div></div>`;
   function recordPayment(ym){
     openPaymentModal(s, ym, ()=>{ renderScanResultCard(s,false); renderGroupStudentList(); renderGroupStats(); renderGroupPayments(); });
   }
@@ -1788,7 +1895,8 @@ function openStudentModal(id, prefillBarcode, forcedGroupId){
       </div>
       <div class="field"><label>رقم تليفون الطالب</label><input id="f_phone" value="${existing?escapeHtml(existing.phone||''):''}"></div>
       <div class="field"><label>رقم تليفون ولي الأمر</label><input id="f_parent" value="${existing?escapeHtml(existing.parentPhone||''):''}"></div>
-      <div class="field"><label>الاشتراك الشهري (جنيه)</label><input id="f_fee" type="number" value="${existing?existing.fee||'':''}"></div>
+      <div class="field" id="f_feeField"><label id="f_feeLbl">الاشتراك الشهري (جنيه)</label><input id="f_fee" type="number" value="${existing?existing.fee||'':''}"></div>
+      <div class="pricing-note" id="f_priceNote" style="display:none;"></div>
       <label style="display:flex; align-items:center; gap:8px; font-size:13px; margin:4px 0 12px;">
         <input type="checkbox" id="f_notify" ${(!existing || existing.notifyParent!==false)?'checked':''}> إرسال إخطارات الغياب لولي الأمر
       </label>
@@ -1800,6 +1908,19 @@ function openStudentModal(id, prefillBarcode, forcedGroupId){
       </div>
     </div>`;
   document.body.appendChild(ov);
+  let feeHidden = false;
+  function syncFeeField(){
+    const g = getGroup(document.getElementById('f_group').value);
+    const gp = g ? groupCurrentPrice(g) : null;
+    const note = document.getElementById('f_priceNote');
+    feeHidden = gp!=null;
+    document.getElementById('f_feeField').style.display = feeHidden ? 'none' : '';
+    note.style.display = (feeHidden || g) ? '' : 'none';
+    if(feeHidden) note.innerHTML = `💵 اشتراك المجموعة: <b>${gp.toLocaleString('ar-EG')} ج.م / شهر</b> — بيتطبّق تلقائيًا على الطالب.`;
+    else if(g){ note.innerHTML = `⚠ سعر مجموعة "${escapeHtml(g.name)}" لسه غير محدد — حدّده من "إدارة أسعار الاشتراكات". لحد وقتها بيُستخدم الاشتراك الشهري المكتوب هنا مؤقتًا.`; document.getElementById('f_feeLbl').textContent = 'الاشتراك الشهري المؤقت (جنيه)'; }
+  }
+  document.getElementById('f_group').addEventListener('change', syncFeeField);
+  syncFeeField();
   document.getElementById('f_barcode').focus();
   ov.querySelector('#cancelBtn').onclick = ()=> ov.remove();
   ov.addEventListener('click', (e)=>{ if(e.target===ov) ov.remove(); });
@@ -1833,7 +1954,7 @@ function openStudentModal(id, prefillBarcode, forcedGroupId){
     const groupId = document.getElementById('f_group').value || null;
     const phone = document.getElementById('f_phone').value.trim();
     const parentPhone = document.getElementById('f_parent').value.trim();
-    const fee = parseFloat(document.getElementById('f_fee').value) || 0;
+    const fee = feeHidden ? ((existing && Number(existing.fee)) || 0) : (parseFloat(document.getElementById('f_fee').value) || 0);
     const notes = document.getElementById('f_notes').value.trim();
     const notifyParent = document.getElementById('f_notify').checked;
     let savedId;
@@ -1903,7 +2024,7 @@ function renderProfile(id){
       <div class="info-grid">
         <div class="info-item"><div class="k">تليفون الطالب</div><div class="v">${escapeHtml(s.phone||'—')}</div></div>
         <div class="info-item"><div class="k">تليفون ولي الأمر</div><div class="v">${escapeHtml(s.parentPhone||'—')} ${s.notifyParent===false?'<span class="pill unpaid" style="font-size:10px;">الإخطارات موقوفة</span>':''}</div></div>
-        <div class="info-item"><div class="k">الاشتراك الشهري</div><div class="v">${s.fee||0} ج.م</div></div>
+        <div class="info-item"><div class="k">الاشتراك الشهري${g?` — ${escapeHtml(g.name)}`:''}</div><div class="v">${feeDisplayHtml(s, ymKey())}</div></div>
         <div class="info-item"><div class="k">تاريخ التسجيل في السيستم</div><div class="v">${s.createdAt ? new Date(s.createdAt).toLocaleDateString('ar-EG', {day:'2-digit', month:'2-digit', year:'numeric'}) : 'تاريخ التسجيل غير متوفر'}</div></div>
       </div>
       ${s.notes?`<p style="margin-top:12px; font-size:13px; color:var(--ink-soft);">📝 ${escapeHtml(s.notes)}</p>`:''}
@@ -2353,7 +2474,7 @@ function renderIncomePaymentLists(ym){
             <div class="student-row" style="cursor:default;">
               <div>
                 <div class="name">${escapeHtml(s.name)}</div>
-                <div class="meta">${s.fee?s.fee+' ج.م':'—'}</div>
+                <div class="meta">${(()=>{ const d = payInfo(s, ym).due; return d ? d+' ج.م' : '—'; })()}</div>
               </div>
               <div style="display:flex; align-items:center; gap:8px;">
                 ${showAttendance?`<span class="pill warn">حضر ${presentCount(s)} حصة</span>`:''}
@@ -2390,6 +2511,184 @@ function monthsBetween(startYm, endYm){
   return out;
 }
 
+/* ============ تسعير الاشتراك على مستوى المجموعة (Group-Based Pricing) ============
+   group.priceHistory = [{ from:'YYYY-MM', price:Number, prev:Number|null, changedAt:ISO }]
+   - المطلوب لشهر معيّن = آخر سعر تاريخ سريانه <= الشهر ده (groupPriceAt) → السعر مرتبط بالمجموعة + الشهر.
+   - أي شهر له سجل دفع متسجّل بيحتفظ بـ due المتجمّد جواه، فتغيير سعر المجموعة مبيلمسش الشهور/الدفعات القديمة.
+   - مجموعة بدون priceHistory = "غير محدد السعر": مبنفترضش رقم، وبنكمّل مؤقتًا على fee القديم بتاع الطالب (بيانات موجودة عندك أصلًا)
+     لحد ما تحدّد سعر المجموعة. fee القديم مبيتمسحش ولا بيتعدّل. */
+function groupPriceHistory(g){
+  if(!g || !Array.isArray(g.priceHistory)) return [];
+  return g.priceHistory
+    .filter(h=> h && /^\d{4}-\d{2}$/.test(h.from) && Number(h.price)>0)
+    .slice()
+    .sort((a,b)=> a.from<b.from ? -1 : a.from>b.from ? 1 : ((a.changedAt||'')<(b.changedAt||'') ? -1 : 1));
+}
+function groupPriceAt(g, ym){
+  let p = null;
+  groupPriceHistory(g).forEach(h=>{ if(h.from <= ym) p = Number(h.price); });
+  return p;
+}
+function groupCurrentPrice(g){ return groupPriceAt(g, ymKey()); }
+// المبلغ المستحق لطالب في شهر معيّن (سعر المجموعة الساري في الشهر ده، وإلا fee القديم)
+function monthlyDue(s, ym){
+  const gp = groupPriceAt(getGroup(s.groupId), ym);
+  return gp!=null ? gp : (Number(s.fee)||0);
+}
+function priceSource(s, ym){
+  if(groupPriceAt(getGroup(s.groupId), ym)!=null) return 'group';
+  return Number(s.fee)>0 ? 'student-legacy' : 'none';
+}
+// بيسجّل تغيير السعر في السجل (بدون حذف أي سجل قديم). بيرجّع false لو مفيش تغيير فعلي
+function setGroupPrice(g, price, from){
+  const prev = groupPriceAt(g, from);
+  if(prev!=null && prev===price) return false;
+  if(!Array.isArray(g.priceHistory)) g.priceHistory = [];
+  g.priceHistory.push({ from, price, prev, changedAt:new Date().toISOString() });
+  return true;
+}
+function groupPriceLabel(g){
+  const cur = groupCurrentPrice(g);
+  if(cur!=null) return `${cur.toLocaleString('ar-EG')} ج.م / شهر`;
+  const h = groupPriceHistory(g);
+  if(h.length) return `يبدأ من ${ymLabel(h[0].from)} (${Number(h[0].price).toLocaleString('ar-EG')} ج.م)`;
+  return null;
+}
+function groupPriceBadge(g){
+  const l = groupPriceLabel(g);
+  return l ? `<span class="price-tag">💵 ${escapeHtml(l)}</span>` : `<span class="price-tag unset">⚠ السعر غير محدد</span>`;
+}
+// عرض الاشتراك الشهري لطالب (مع تنبيه لو لسه على السعر القديم المؤقت)
+function feeDisplayHtml(s, ym){
+  const amt = monthlyDue(s, ym), src = priceSource(s, ym);
+  if(!(amt>0)) return '<span style="color:var(--red)">غير محدد</span>';
+  return `${amt.toLocaleString('ar-EG')} ج.م` + (src==='group' ? '' : ' <small style="color:var(--gold)">(مؤقت — سعر المجموعة غير محدد)</small>');
+}
+// لو تاريخ السريان قبل الشهر الحالي → تأكيد (لأنه هيغيّر المستحق للشهور اللي لسه ملهاش سجل دفع)
+function confirmPriceFrom(from){
+  if(from >= ymKey()) return true;
+  return confirm(`السعر هيسري من ${ymLabel(from)} (قبل الشهر الحالي).\nده هيغيّر المبلغ المستحق للشهور اللي لسه مفيهاش دفعات متسجّلة من الشهر ده.\nالشهور اللي فيها دفعات متسجّلة مش هتتغيّر. متأكد؟`);
+}
+
+function renderPricingBox(){
+  const box = document.getElementById('pricingBox'); if(!box) return;
+  if(!GROUPS.length){ box.innerHTML = ''; return; }
+  const prevOpen = box.querySelector('details') ? box.querySelector('details').open : null;
+  const unset = GROUPS.filter(g=> groupCurrentPrice(g)==null);
+  const rows = GROUPS.map(g=>{
+    const n = DATA.filter(s=>s.groupId===g.id).length;
+    const cur = groupCurrentPrice(g);
+    const hasHist = groupPriceHistory(g).length>0;
+    const status = cur!=null ? '<span class="pill paid">محدد</span>' : (hasHist ? '<span class="pill warn">مجدول</span>' : '<span class="pill unpaid">غير محدد</span>');
+    return `<tr>
+      <td>${escapeHtml(g.name)}</td><td>${n}</td>
+      <td class="amt">${cur!=null ? cur.toLocaleString('ar-EG')+' ج.م' : '—'}</td>
+      <td>${status}</td>
+      <td><button class="btn ${cur==null?'gold':'outline'} small" data-price-gid="${escapeHtml(g.id)}">✎ ${cur!=null?'تعديل السعر':'تحديد السعر'}</button></td>
+    </tr>`;
+  }).join('');
+  const open = prevOpen!=null ? prevOpen : unset.length>0;
+  box.innerHTML = `
+    <details class="card pricing-card" ${open?'open':''} style="margin-bottom:16px;">
+      <summary>
+        <span>💵 إدارة أسعار الاشتراكات</span>
+        ${unset.length ? `<span class="pill unpaid">${unset.length} مجموعة غير محددة السعر</span>` : '<span class="pill paid">كل المجموعات متسعّرة</span>'}
+      </summary>
+      ${unset.length ? `<p class="pricing-note">⚠ المجموعات دي لسه معمول لها سعر. لحد ما تحدّد السعر، بنستخدم "الاشتراك الشهري" القديم المسجّل لكل طالب مؤقتًا (من غير ما نفترض أي رقم).</p>` : ''}
+      <div style="overflow:auto;"><table class="income-table">
+        <tr><th>المجموعة</th><th>عدد الطلاب</th><th>السعر الشهري</th><th>الحالة</th><th></th></tr>${rows}
+      </table></div>
+      <div style="margin-top:10px;"><button class="btn outline small" id="pricingAuditBtn">🔍 فحص ربط الطلاب بأسعار مجموعاتهم</button></div>
+    </details>`;
+  box.querySelectorAll('[data-price-gid]').forEach(b=>{
+    b.onclick = ()=>{ const g = getGroup(b.dataset.priceGid); if(g) openGroupPriceModal(g, ()=>renderGroupsList()); };
+  });
+  box.querySelector('#pricingAuditBtn').onclick = openPricingAuditModal;
+}
+
+function openGroupPriceModal(g, afterSave){
+  const cur = groupCurrentPrice(g);
+  const hist = groupPriceHistory(g).slice().reverse();
+  const members = DATA.filter(s=>s.groupId===g.id).length;
+  const ov = document.createElement('div'); ov.className = 'overlay';
+  ov.innerHTML = `
+    <div class="modal">
+      <div class="modal-head"><h3>💵 سعر اشتراك: ${escapeHtml(g.name)}</h3><button class="close" id="gpmClose">×</button></div>
+      <div class="modal-body">
+        <div class="stats-row">
+          <div class="stat"><div class="num">${members}</div><div class="lbl">طالب في المجموعة</div></div>
+          <div class="stat"><div class="num" style="color:${cur!=null?'var(--green)':'var(--red)'}">${cur!=null?cur.toLocaleString('ar-EG'):'—'}</div><div class="lbl">السعر الحالي (ج.م)</div></div>
+        </div>
+        <div class="field"><label>${cur!=null?'السعر الجديد':'السعر الشهري'} (جنيه)</label><input id="gpmPrice" type="number" min="0" step="0.01" value="${cur!=null?cur:''}" placeholder="اكتب السعر"></div>
+        <div class="field"><label>ساري من شهر</label><input id="gpmFrom" type="month" value="${ymKey()}"></div>
+        <p class="pricing-note">السعر بيتطبّق على كل طلاب المجموعة تلقائيًا من الشهر المختار وما بعده. الشهور اللي فيها دفعات متسجّلة والمدفوعات القديمة مش بتتغيّر أبدًا.</p>
+        ${hist.length ? `<div class="section-title" style="margin:10px 0 6px;"><span>🕘 سجل الأسعار</span><div class="line"></div></div>
+        <div class="student-list">${hist.map(h=>`
+          <div class="student-row" style="cursor:default;padding:8px 10px;">
+            <div><div class="name">${Number(h.price).toLocaleString('ar-EG')} ج.م — من ${ymLabel(h.from)}</div>
+            <div class="meta">${h.prev!=null ? 'كان: '+Number(h.prev).toLocaleString('ar-EG')+' ج.م' : 'أول تحديد للسعر'}${h.changedAt?` · اتغيّر ${escapeHtml(new Date(h.changedAt).toLocaleDateString('ar-EG'))}`:''}</div></div>
+          </div>`).join('')}</div>` : ''}
+        <div class="modal-actions"><button class="btn outline" id="gpmCancel">إلغاء</button><button class="btn gold" id="gpmSave">💾 حفظ السعر</button></div>
+      </div>
+    </div>`;
+  document.body.appendChild(ov);
+  ov.addEventListener('click', e=>{ if(e.target===ov) ov.remove(); });
+  ov.querySelector('#gpmClose').onclick = ov.querySelector('#gpmCancel').onclick = ()=> ov.remove();
+  ov.querySelector('#gpmSave').onclick = async ()=>{
+    const price = Number(ov.querySelector('#gpmPrice').value);
+    const from = ov.querySelector('#gpmFrom').value;
+    if(!Number.isFinite(price) || price<=0){ showToast('اكتب سعر صحيح أكبر من صفر'); return; }
+    if(!/^\d{4}-\d{2}$/.test(from)){ showToast('اختار الشهر اللي السعر يسري منه'); return; }
+    if(!confirmPriceFrom(from)) return;
+    if(!setGroupPrice(g, price, from)){ showToast('السعر زي ما هو — مفيش تغيير'); return; }
+    await saveData();
+    ov.remove();
+    showToast(`تم حفظ سعر ${g.name}: ${price} ج.م من ${ymLabel(from)}`);
+    if(afterSave) afterSave();
+  };
+}
+
+// فحص (قراءة فقط) لربط كل طالب حالي بسعر مجموعته — مبيعدّلش أي بيانات
+function auditGroupPricing(){
+  const ym = ymKey();
+  const rows = { ok:[], unpricedGroup:[], noGroup:[], feeDiffers:[] };
+  DATA.forEach(s=>{
+    const g = getGroup(s.groupId);
+    if(!g){ rows.noGroup.push(s); return; }
+    const gp = groupPriceAt(g, ym);
+    if(gp==null){ rows.unpricedGroup.push(s); return; }
+    rows.ok.push(s);
+    const legacy = Number(s.fee)||0;
+    if(legacy>0 && legacy!==gp) rows.feeDiffers.push({ s, legacy, gp });
+  });
+  return rows;
+}
+function openPricingAuditModal(){
+  const a = auditGroupPricing();
+  const list = (arr, fmt)=> arr.length ? `<div class="student-list">${arr.slice(0,40).map(fmt).join('')}</div>${arr.length>40?`<p class="meta">... و${arr.length-40} طالب تانيين</p>`:''}` : '';
+  const row = (s, extra)=>`<div class="student-row" style="cursor:default;padding:7px 10px;"><div><div class="name">${escapeHtml(s.name)}</div><div class="meta">${escapeHtml((getGroup(s.groupId)||{}).name||'بدون مجموعة')}${extra?' — '+extra:''}</div></div></div>`;
+  const ov = document.createElement('div'); ov.className = 'overlay';
+  ov.innerHTML = `
+    <div class="modal">
+      <div class="modal-head"><h3>🔍 فحص ربط الطلاب بالأسعار</h3><button class="close" id="auClose">×</button></div>
+      <div class="modal-body">
+        <div class="stats-row">
+          <div class="stat"><div class="num" style="color:var(--green)">${a.ok.length}</div><div class="lbl">مربوطين بسعر مجموعتهم</div></div>
+          <div class="stat"><div class="num" style="color:var(--red)">${a.unpricedGroup.length}</div><div class="lbl">مجموعتهم غير مسعّرة</div></div>
+          <div class="stat"><div class="num" style="color:var(--gold)">${a.noGroup.length}</div><div class="lbl">بدون مجموعة</div></div>
+        </div>
+        <p class="pricing-note">الربط بيتم بالمرجع (الطالب ← مجموعته ← سعرها)، يعني مفيش بيانات طلاب اتعدّلت. الأرقام دي للمتابعة فقط.</p>
+        ${a.unpricedGroup.length ? `<div class="section-title" style="margin:8px 0;"><span>⚠ مجموعتهم غير مسعّرة (بيستخدموا الاشتراك القديم مؤقتًا)</span><div class="line"></div></div>${list(a.unpricedGroup, s=>row(s, (Number(s.fee)>0 ? 'اشتراك قديم: '+s.fee+' ج.م' : 'مفيش اشتراك محدد')))}` : ''}
+        ${a.noGroup.length ? `<div class="section-title" style="margin:8px 0;"><span>👥 طلاب بدون مجموعة</span><div class="line"></div></div>${list(a.noGroup, s=>row(s, ''))}` : ''}
+        ${a.feeDiffers.length ? `<div class="section-title" style="margin:8px 0;"><span>ℹ اشتراكهم القديم مختلف عن سعر المجموعة (سعر المجموعة هو المعتمد)</span><div class="line"></div></div>${list(a.feeDiffers, x=>row(x.s, 'قديم '+x.legacy+' ← المجموعة '+x.gp))}` : ''}
+        <div class="modal-actions"><button class="btn outline" id="auOk">إغلاق</button></div>
+      </div>
+    </div>`;
+  document.body.appendChild(ov);
+  ov.addEventListener('click', e=>{ if(e.target===ov) ov.remove(); });
+  ov.querySelector('#auClose').onclick = ov.querySelector('#auOk').onclick = ()=> ov.remove();
+}
+
 function payEntries(pay){
   if(!pay) return [];
   if(Array.isArray(pay.entries)) return pay.entries;
@@ -2401,7 +2700,7 @@ function payInfo(s, ym){
   const entries = payEntries(pay);
   const received = entries.reduce((a,e)=>a+(Number(e.amount)||0), 0);
   const exempt = !!(pay && pay.exempt);
-  const due = (pay && pay.due!=null && pay.due!=='') ? (Number(pay.due)||0) : (Number(s.fee)||0);
+  const due = (pay && pay.due!=null && pay.due!=='') ? (Number(pay.due)||0) : monthlyDue(s, ym);
   const legacyPaid = !!(pay && pay.paid && !Array.isArray(pay.entries));
   const settled = exempt || legacyPaid || (due>0 ? received>=due : received>0);
   const dates = entries.map(e=>e.date).filter(Boolean).sort();
@@ -2433,10 +2732,10 @@ function openPaymentModal(s, ym, onDone){
     if(old.paid){ if(amt>0) old.due = amt; else old.exempt = true; }
   }
   let dueDraft = null;
-  const ov = document.createElement('div'); ov.className = 'overlay';
+  const ov = document.createElement('div'); ov.className = 'overlay pay-overlay';
   document.body.appendChild(ov);
   ov.addEventListener('click', e=>{ if(e.target===ov) ov.remove(); });
-  const getRec = ()=>{ if(!s.payments[ym]) s.payments[ym] = { paid:false, amount:0, date:'', due:Number(s.fee)||0, entries:[] }; return s.payments[ym]; };
+  const getRec = ()=>{ if(!s.payments[ym]) s.payments[ym] = { paid:false, amount:0, date:'', due:monthlyDue(s, ym), entries:[], groupId:s.groupId||null, dueSource:priceSource(s, ym) }; return s.payments[ym]; };
   async function commit(msg){
     syncPayRecord(s, ym);
     await saveData();
@@ -2689,7 +2988,7 @@ function studentInfoCols(s, groupName){
     'رقم الطالب': s.phone||'',
     'رقم ولي الأمر': s.parentPhone||'',
     'المجموعة': groupName,
-    'الاشتراك الشهري (ج.م)': Number(s.fee)||''
+    'الاشتراك الشهري (ج.م)': monthlyDue(s, ymKey())||''
   };
 }
 
@@ -3267,7 +3566,7 @@ function renderReportsData(){
     r.present+=a.present; r.absent+=a.absent; present+=a.present; absent+=a.absent;
     const pay=s.payments && s.payments[ym];
     { const pi=payInfo(s,ym); r.collected+=pi.received; collected+=pi.received; if(pi.settled){ r.paid++; paidCount++; } }
-    const fee=Number(s.fee)||0; r.expected+=fee; expected+=fee;
+    const fee=payInfo(s,ym).due; r.expected+=fee; expected+=fee;
     if(s.createdAt && String(s.createdAt).slice(0,7)===ym) newStudents++;
   });
 
@@ -3654,6 +3953,261 @@ document.getElementById('settingsBtn').onclick = ()=>{
   };
 };
 
+/* ============ اختصارات الدفع السريع (Shift + ...) ============
+   الطالب النشط = آخر طالب اتعرّف عليه بمسح RFID ناجح.
+   Shift+Enter → دفع الشهر الحالي | Shift+M → دفع شهر سابق | Shift+P → شاشة الدفع السريع | Esc → إغلاق/إلغاء
+   - بتشتغل والتركيز على خانة المسح (مع منع تفعيلها بالغلط من حرف P جاي من قارئ الكروت)
+   - مفيش تسجيل للدفع إلا بعد تأكيد صريح، ومفيش دفع مكرر لنفس الشهر
+   - الكتابة العادية مبتتأثرش: لو الخانة فيها نص بيتكتب/بيتمسح عادي، وفي الـ textarea مفيش اعتراض */
+let ACTIVE_STUDENT_ID = null;
+function setActiveStudent(s){ ACTIVE_STUDENT_ID = s ? s.id : null; }
+function getActiveStudent(){ return ACTIVE_STUDENT_ID ? (DATA.find(x=>x.id===ACTIVE_STUDENT_ID) || null) : null; }
+
+function openPayOverlay(){
+  const ov = document.createElement('div'); ov.className = 'overlay pay-overlay';
+  document.body.appendChild(ov);
+  ov.addEventListener('click', e=>{ if(e.target===ov) ov.remove(); });
+  return ov;
+}
+function closeTopPayOverlay(){
+  const all = document.querySelectorAll('.pay-overlay');
+  if(!all.length) return false;
+  all[all.length-1].remove();
+  const sc = document.getElementById('scanInput'); if(sc && !document.querySelector('.overlay')) sc.focus();
+  return true;
+}
+function upgradeLegacyPay(rec){
+  if(rec && !Array.isArray(rec.entries)){
+    const amt = Number(rec.amount)||0;
+    rec.entries = (rec.paid && amt>0) ? [{ id:uid('p'), amount:amt, date:rec.date||'', note:'' }] : [];
+    if(rec.paid){ if(amt>0) rec.due = amt; else rec.exempt = true; }
+  }
+}
+function unpaidPastMonths(s){
+  const end = ymAdd(ymKey(), -1), start = studentStartYm(s);
+  if(start > end) return [];
+  const out = [];
+  monthsBetween(start, end).forEach(ym=>{
+    if(inArchiveGap(s, ym)) return;
+    const i = payInfo(s, ym);
+    if(!i.settled && i.remaining>0) out.push({ ym, info:i });
+  });
+  return out.reverse();   // الأحدث أولًا
+}
+function refreshAfterPayment(){
+  const s = getActiveStudent();
+  if(s && document.getElementById('scanResult') && document.getElementById('scanResult').innerHTML.trim()) renderScanResultCard(s, false);
+  if(document.getElementById('groupStudentList')) renderGroupStudentList();
+  if(document.getElementById('groupStats')) renderGroupStats();
+  if(document.getElementById('groupPayBox')) renderGroupPayments();
+}
+
+// نافذة التأكيد — الدفع مبيتسجّلش إلا من هنا
+function requestPayment(s, ym, onDone){
+  if(document.querySelector('.pay-confirm')) return;           // تأكيد مفتوح بالفعل (يمنع التكرار)
+  const i = payInfo(s, ym);
+  if(i.exempt){ showToast(`شهر ${ymLabel(ym)} معفى للطالب ${s.name}`); return; }
+  if(i.settled){ showToast(`⛔ شهر ${ymLabel(ym)} مدفوع بالفعل للطالب ${s.name}`); return; }
+  const g = getGroup(s.groupId);
+  const amount = i.remaining;
+  if(!(amount>0)){
+    if(g && groupCurrentPrice(g)==null && !(i.rec && i.due>0)){
+      showToast(`مجموعة ${g.name} سعرها غير محدد — حدّد السعر الأول`);
+      openGroupPriceModal(g, ()=>{ if(document.getElementById('groupGrid') && document.getElementById('groupsView').style.display!=='none') renderGroupsList(); else if(document.getElementById('groupView') && document.getElementById('groupView').style.display!=='none') renderGroupView(); });
+    }else showToast('مفيش مبلغ مستحق محدد للشهر ده');
+    return;
+  }
+  const ov = openPayOverlay(); ov.classList.add('pay-confirm');
+  const partialNote = i.received>0 ? `<div class="meta" style="margin-top:6px;">مدفوع سابقًا ${i.received.toLocaleString('ar-EG')} من ${i.due.toLocaleString('ar-EG')} ج.م — هيتسجّل المتبقي</div>` : '';
+  ov.innerHTML = `
+    <div class="modal" tabindex="-1" id="qpBox">
+      <div class="modal-head"><h3>✅ تأكيد تسجيل الدفع</h3></div>
+      <div class="modal-body">
+        <div class="info-grid">
+          <div class="info-item"><div class="k">الطالب</div><div class="v">${escapeHtml(s.name)}</div></div>
+          <div class="info-item"><div class="k">المجموعة</div><div class="v">${escapeHtml(g?g.name:'بدون مجموعة')}</div></div>
+          <div class="info-item"><div class="k">الشهر</div><div class="v">${ymLabel(ym)}</div></div>
+          <div class="info-item"><div class="k">المبلغ</div><div class="v" style="color:var(--green);font-size:20px;">${amount.toLocaleString('ar-EG')} ج.م</div></div>
+        </div>
+        ${partialNote}
+        <p class="meta" style="margin:10px 0 0;">اضغط <span class="kbd">Enter</span> للتأكيد أو <span class="kbd">Esc</span> للإلغاء</p>
+        <div class="modal-actions"><button class="btn outline" id="qpCancel">إلغاء</button><button class="btn gold" id="qpOk">💳 تأكيد الدفع</button></div>
+      </div>
+    </div>`;
+  let armed = false, busy = false;
+  setTimeout(()=>{ armed = true; }, 350);      // يمنع إن ضغطة Enter مستمرة تأكّد بالغلط
+  const box = ov.querySelector('#qpBox'); box.focus();
+  async function doConfirm(){
+    if(busy || !armed) return; busy = true;
+    ov.querySelector('#qpOk').disabled = true;
+    const st = DATA.find(x=>x.id===s.id);
+    if(!st){ ov.remove(); showToast('الطالب مش موجود'); return; }
+    st.payments = st.payments || {};
+    let rec = st.payments[ym];
+    upgradeLegacyPay(rec);
+    const now = payInfo(st, ym);                              // إعادة فحص لحظة التأكيد (حماية من التكرار)
+    if(now.settled){ ov.remove(); showToast(`⛔ شهر ${ymLabel(ym)} اتدفع قبل كده`); return; }
+    const amt = now.remaining;
+    if(!(amt>0)){ ov.remove(); showToast('مفيش مبلغ مستحق'); return; }
+    if(!rec) rec = st.payments[ym] = { paid:false, amount:0, date:'', due:monthlyDue(st, ym), entries:[], groupId:st.groupId||null, dueSource:priceSource(st, ym) };
+    if(rec.due==null || rec.due==='') rec.due = monthlyDue(st, ym);   // تثبيت مستحق الشهر ده بسعر وقته
+    SETTINGS.receiptSeq = (Number(SETTINGS.receiptSeq)||0) + 1;
+    rec.entries.push({ id:uid('p'), amount:amt, date:todayKey(), note:'دفع سريع (اختصار كيبورد)', no:SETTINGS.receiptSeq });
+    syncPayRecord(st, ym);
+    ov.remove();
+    await saveData();
+    showToast(`✔ اتسجّل دفع ${st.name} — ${ymLabel(ym)}: ${amt} ج.م`);
+    refreshAfterPayment();
+    if(onDone) onDone();
+    const sc = document.getElementById('scanInput'); if(sc && !document.querySelector('.overlay')) sc.focus();
+  }
+  ov.querySelector('#qpOk').onclick = doConfirm;
+  ov.querySelector('#qpCancel').onclick = ()=> closeTopPayOverlay();
+  ov.addEventListener('keydown', e=>{
+    if(e.key==='Enter' && !e.shiftKey && !e.repeat && e.target.id!=='qpCancel'){ e.preventDefault(); doConfirm(); }
+  });
+}
+
+// Shift+Backspace — قائمة الشهور السابقة غير المدفوعة
+function openPastMonthsPicker(s){
+  if(document.querySelector('.pay-overlay')) return;
+  if(!unpaidPastMonths(s).length){ showToast(`${s.name}: مفيش شهور سابقة غير مدفوعة ✓`); return; }
+  const ov = openPayOverlay();
+  function draw(){
+    const st = getActiveStudent() || s;
+    const list = unpaidPastMonths(st);
+    if(!list.length){ ov.remove(); return; }
+    const g = getGroup(st.groupId);
+    ov.innerHTML = `
+      <div class="modal">
+        <div class="modal-head"><h3>⏪ دفع شهر سابق — ${escapeHtml(st.name)}</h3><button class="close" id="pmpClose">×</button></div>
+        <div class="modal-body">
+          <p class="meta">${g?escapeHtml(g.name)+' — ':''}اختار الشهر (المبلغ حسب المستحق وقتها). <span class="kbd">Esc</span> للإغلاق</p>
+          <div class="student-list" style="max-height:50vh;overflow:auto;">${list.map(x=>`
+            <div class="student-row" style="cursor:default;">
+              <div><div class="name">${ymLabel(x.ym)}</div>
+              <div class="meta">${x.info.partial ? `جزئي: متبقي ${x.info.remaining.toLocaleString('ar-EG')} من ${x.info.due.toLocaleString('ar-EG')} ج.م` : `المستحق ${x.info.due.toLocaleString('ar-EG')} ج.م`}</div></div>
+              <button class="btn gold small" data-pm="${x.ym}">💳 ${x.info.remaining.toLocaleString('ar-EG')} ج.م</button>
+            </div>`).join('')}</div>
+        </div>
+      </div>`;
+    ov.querySelector('#pmpClose').onclick = ()=> ov.remove();
+    ov.querySelectorAll('[data-pm]').forEach(b=> b.onclick = ()=> requestPayment(st, b.dataset.pm, draw));
+    const first = ov.querySelector('[data-pm]'); if(first) first.focus();
+  }
+  draw();
+}
+
+// Shift+P — شاشة الدفع السريع
+function openQuickPayment(){
+  const s = getActiveStudent();
+  if(!s){ showToast('امسح كارت الطالب الأول (مفيش طالب نشط)'); return; }
+  if(document.querySelector('.pay-overlay')) return;
+  const ov = openPayOverlay();
+  function draw(){
+    const st = getActiveStudent() || s;
+    const g = getGroup(st.groupId);
+    const curYm = ymKey(), ci = payInfo(st, curYm);
+    const past = unpaidPastMonths(st);
+    const recorded = Object.keys(st.payments||{}).sort().reverse().slice(0, 24);
+    ov.innerHTML = `
+      <div class="modal">
+        <div class="modal-head"><h3>⚡ دفع سريع — ${escapeHtml(st.name)}</h3><button class="close" id="qpClose">×</button></div>
+        <div class="modal-body">
+          <div class="meta">${g?escapeHtml(g.name):'بدون مجموعة'} ${g?groupPriceBadge(g):''}</div>
+          <div class="section-title" style="margin:12px 0 6px;"><span>الشهر الحالي — ${ymLabel(curYm)}</span><div class="line"></div></div>
+          <div class="student-row" style="cursor:default;">
+            <div><div class="name">${payStatusPill(ci)} ${ci.due ? ci.due.toLocaleString('ar-EG')+' ج.م' : '<span style="color:var(--red)">السعر غير محدد</span>'}</div>
+            ${ci.partial?`<div class="meta">متبقي ${ci.remaining.toLocaleString('ar-EG')} ج.م</div>`:''}</div>
+            <button class="btn gold small" id="qpCur" ${ci.settled?'disabled':''}>💳 دفع الشهر الحالي</button>
+          </div>
+          <div class="section-title" style="margin:12px 0 6px;"><span>شهور سابقة غير مدفوعة (${past.length})</span><div class="line"></div></div>
+          ${past.length ? `<div class="student-list" style="max-height:26vh;overflow:auto;">${past.map(x=>`
+            <div class="student-row" style="cursor:default;"><div><div class="name">${ymLabel(x.ym)}</div><div class="meta">${x.info.partial?'متبقي ':'المستحق '}${x.info.remaining.toLocaleString('ar-EG')} ج.م</div></div>
+            <button class="btn outline small" data-pm="${x.ym}">💳 دفع</button></div>`).join('')}</div>` : '<div class="empty" style="padding:8px;">مفيش متأخرات ✓</div>'}
+          <div class="section-title" style="margin:12px 0 6px;"><span>اختيار شهر معيّن</span><div class="line"></div></div>
+          <div style="display:flex;gap:8px;align-items:center;"><input type="month" id="qpMonth" value="${curYm}" style="flex:1;"><button class="btn outline small" id="qpPickBtn">💳 دفع الشهر المختار</button></div>
+          <div class="section-title" style="margin:12px 0 6px;"><span>🧾 سجل المدفوعات</span><div class="line"></div></div>
+          ${recorded.length ? `<div style="max-height:26vh;overflow:auto;"><table class="income-table">
+            <tr><th>الشهر</th><th>الحالة</th><th>المدفوع</th><th>المستحق</th><th>تاريخ</th></tr>
+            ${recorded.map(ym=>{ const i = payInfo(st, ym); return `<tr><td>${ymLabel(ym)}</td><td>${payStatusPill(i)}</td><td class="amt">${i.received.toLocaleString('ar-EG')}</td><td>${i.due.toLocaleString('ar-EG')}</td><td>${escapeHtml(i.dates.join(' ، ')||'—')}</td></tr>`; }).join('')}
+          </table></div>` : '<div class="empty" style="padding:8px;">لا توجد مدفوعات مسجّلة</div>'}
+          <p class="meta" style="margin-top:10px;"><span class="kbd">Esc</span> للإغلاق دون حفظ</p>
+        </div>
+      </div>`;
+    ov.querySelector('#qpClose').onclick = ()=> ov.remove();
+    ov.querySelector('#qpCur').onclick = ()=> requestPayment(st, curYm, draw);
+    ov.querySelectorAll('[data-pm]').forEach(b=> b.onclick = ()=> requestPayment(st, b.dataset.pm, draw));
+    ov.querySelector('#qpPickBtn').onclick = ()=>{
+      const ym = ov.querySelector('#qpMonth').value;
+      if(!/^\d{4}-\d{2}$/.test(ym)){ showToast('اختار الشهر'); return; }
+      requestPayment(st, ym, draw);
+    };
+  }
+  draw();
+}
+
+let LAST_PRINTABLE_TS = 0, P_TOKEN = 0, SC_LOCK_UNTIL = 0;
+function isEditableEl(t){
+  if(!t) return false;
+  const tag = (t.tagName||'').toUpperCase();
+  if(tag==='TEXTAREA') return true;
+  if(tag==='INPUT'){ const ty = (t.type||'text').toLowerCase(); return !['checkbox','radio','button','submit','range','color','file'].includes(ty); }
+  return !!t.isContentEditable;
+}
+function shortcutsEnabled(){
+  const wrap = document.getElementById('appWrap');
+  return !!(LOAD_OK && currentUID && wrap && wrap.style.display!=='none' && !document.querySelector('.overlay:not(.pay-overlay)'));
+}
+document.addEventListener('keydown', function(e){
+  const now = performance.now();
+  const printable = !!e.key && e.key.length===1;
+  const gap = now - LAST_PRINTABLE_TS;
+  if(printable){ LAST_PRINTABLE_TS = now; P_TOKEN++; }       // أي حرف تاني بعد Shift+P معناه إنه قارئ كروت مش اختصار
+
+  if(e.key==='Escape'){                                       // إغلاق شاشة الدفع/إلغاء العملية بدون حفظ
+    if(document.querySelector('.pay-overlay')){ e.preventDefault(); e.stopPropagation(); closeTopPayOverlay(); }
+    return;
+  }
+  if(!e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.isComposing) return;
+  if(!shortcutsEnabled()) return;
+  const t = e.target, editable = isEditableEl(t);
+
+  if(e.key==='Enter'){
+    if(t && t.tagName==='TEXTAREA') return;                              // سطر جديد عادي في الملاحظات
+    if(document.querySelector('.pay-overlay')){ e.preventDefault(); e.stopPropagation(); return; }
+    const s = getActiveStudent();
+    if(!s){
+      if(editable && t.value) return;                                    // غالبًا مسح كارت — منعطّلوش
+      e.preventDefault(); e.stopPropagation();
+      if(!e.repeat) showToast('امسح كارت الطالب الأول (مفيش طالب نشط)');
+      return;
+    }
+    e.preventDefault(); e.stopPropagation();
+    if(e.repeat || now < SC_LOCK_UNTIL) return;                          // منع التكرار من ضغطة مستمرة
+    SC_LOCK_UNTIL = now + 400;
+    requestPayment(s, ymKey());
+    return;
+  }
+  if(e.code==='KeyP' || e.code==='KeyM'){                                // P = دفع سريع | M = شهر سابق (Month)
+    const isPast = e.code==='KeyM';
+    if(editable && t.value) return;                                      // حرف P عادي وسط كتابة
+    if(gap < 40) return;                                                 // سرعة قارئ كروت مش ضغط إنسان
+    if(document.querySelector('.pay-overlay')){ if(!editable){ e.preventDefault(); } return; }
+    if(e.repeat){ e.preventDefault(); return; }
+    const tok = P_TOKEN;
+    if(!editable) e.preventDefault();
+    setTimeout(()=>{
+      if(tok !== P_TOKEN) return;                                        // اتكتب حرف تاني بعدها = كارت بيتمسح
+      if(editable && t.value && t.value.length===1){ t.value=''; t.dispatchEvent(new Event('input',{bubbles:true})); }
+      if(now < SC_LOCK_UNTIL) return;
+      SC_LOCK_UNTIL = performance.now() + 400;
+      if(isPast){ const st = getActiveStudent(); if(st) openPastMonthsPicker(st); else showToast('امسح كارت الطالب الأول (مفيش طالب نشط)'); }
+      else openQuickPayment();
+    }, editable ? 70 : 0);
+  }
+}, true);
+
 /* ============ Auth ============ */
 function authErr(msg){ document.getElementById('authError').textContent = msg; }
 document.getElementById('loginBtn').onclick = async ()=>{
@@ -3706,6 +4260,7 @@ auth.onAuthStateChanged(async (user)=>{
     renderGroupsList();
   }else{
     stopRealtimeSync(); LOAD_OK = false; DATA = []; ARCHIVE = []; GROUPS = []; SESSIONS = []; ACTIVE_SESSION = null;
+    ACTIVE_STUDENT_ID = null;
     currentUID = null;
     document.getElementById('authScreen').style.display='';
     document.getElementById('appWrap').style.display='none';
