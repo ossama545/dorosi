@@ -1,0 +1,1228 @@
+diff --git a/app.js b/app.js
+index f8499f5..51f5a0a 100644
+--- a/app.js
++++ b/app.js
+@@ -11,7 +11,12 @@ firebase.initializeApp(firebaseConfig);
+ const auth = firebase.auth();
+ const db = firebase.firestore();
+ // تخزين محلي: البرنامج يفضل شغال لو النت قطع، والتعديلات بتتزامن لوحدها لما النت يرجع
+-db.enablePersistence({ synchronizeTabs:true }).catch(e=>console.warn('offline persistence unavailable:', e && e.code));
++let PERSIST_OK = true;
++db.enablePersistence({ synchronizeTabs:true }).catch(e=>{
++  PERSIST_OK = false;
++  console.warn('offline persistence unavailable:', e && e.code);
++  setTimeout(()=>{ try{ showToast('⚠ المتصفح مش مفعّل التخزين المحلي — لو النت قطع التعديلات ممكن تضيع. استخدم نافذة واحدة بس وحدّث المتصفح.'); setSync(); }catch(_){} }, 2500);
++});
+ let currentUID = null;
+ 
+ /* ============ Storage ============ */
+@@ -47,12 +52,17 @@ const DOW = ["سبت","أحد","اثنين","ثلاثاء","أربعاء","خم
+ const ALL_DAYS = ["السبت","الأحد","الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة"];
+ 
+ // يطبّع سجل حصة قديم أو ناقص الحقول بحيث يعمل بأمان مع الكود الجديد بدون فقد بيانات
++function dateKeyFromIso(iso){
++  if(!iso) return '';
++  const d = new Date(iso); if(isNaN(d)) return '';
++  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
++}
+ function normalizeSessionRecord(rec){
+   if(!rec || !Array.isArray(rec.groupIds)) return null;
+   return {
+     id: rec.id || uid('session'),
+     groupIds: rec.groupIds,
+-    days: Array.isArray(rec.days) ? rec.days.slice() : (rec.date ? [rec.date] : []),
++    days: (Array.isArray(rec.days) && rec.days.length) ? rec.days.slice() : (rec.date ? [rec.date] : (dateKeyFromIso(rec.createdAt || rec.openedAt) ? [dateKeyFromIso(rec.createdAt || rec.openedAt)] : [])),
+     resolvedGroupIds: Array.isArray(rec.resolvedGroupIds) ? rec.resolvedGroupIds.slice() : [],
+     status: rec.status === 'completed' ? 'completed' : 'pending',
+     createdAt: rec.createdAt || rec.openedAt || new Date().toISOString(),
+@@ -66,7 +76,22 @@ function normalizeSessionRecord(rec){
+    - لو القواعد (Rules) مش محدّثة: بيكمل بالطريقة القديمة ومبيضيّعش حاجة */
+ let STORAGE_MODE = 'v2';           // 'v2' | 'legacy'
+ let LOAD_OK = false;               // مفيش حفظ قبل ما التحميل ينجح (يمنع مسح الداتا بالغلط)
+-const SAVED = { students:new Map(), meta:{} };
++const SAVED = { students:new Map(), objs:new Map(), meta:{} };   // students = canon string, objs = النسخة المحفوظة على السيرفر (أساس المقارنة)
++const clone = o => JSON.parse(JSON.stringify(o));
++function setSaved(id, obj){ SAVED.students.set(id, canon(obj)); SAVED.objs.set(id, clone(obj)); }
++function delSaved(id){ SAVED.students.delete(id); SAVED.objs.delete(id); }
++let STALE_LOAD = false;            // true = التحميل جه من نسخة الجهاز لأن السيرفر مردّش
++const FORCE_SET = new Set();       // طلاب لازم يتكتبوا كمستند كامل (المستند اتمسح من السيرفر)
++// قراءة بتتأكد إنها من السيرفر لو النت شغال (مش من الكاش القديم)
++async function getFresh(q){
++  let r = await q.get();
++  if(r.metadata && r.metadata.fromCache && navigator.onLine){
++    try{
++      r = await Promise.race([ q.get({ source:'server' }), new Promise((_,rej)=>setTimeout(()=>rej(new Error('timeout')), 8000)) ]);
++    }catch(e){ STALE_LOAD = true; }
++  }
++  return r;
++}
+ let ARCHIVE = [];                  // الطلاب المؤرشفين (محفوظين كاملين، بس مش ظاهرين في باقي البرنامج)
+ function partitionArchive(){ ARCHIVE = DATA.filter(s=>s.archived); DATA = DATA.filter(s=>!s.archived); }
+ const META_KEYS = ['groups','activeSession','sessions','settings'];
+@@ -80,7 +105,8 @@ let PENDING = 0, SAVE_RETRIES = 0;
+ function setSync(){
+   const el = document.getElementById('syncBadge'); if(!el) return;
+   let txt, cls, title;
+-  if(!navigator.onLine){ txt='🟠 أوفلاين'; cls='warn'; title='مفيش نت — التعديلات محفوظة على الجهاز وهتتزامن لوحدها لما النت يرجع'; }
++  if(!navigator.onLine && !PERSIST_OK){ txt='🔴 أوفلاين — غير آمن'; cls='unpaid'; title='مفيش نت والتخزين المحلي غير متاح: التعديلات ممكن تضيع'; }
++  else if(!navigator.onLine){ txt='🟠 أوفلاين'; cls='warn'; title='مفيش نت — التعديلات محفوظة على الجهاز وهتتزامن لوحدها لما النت يرجع'; }
+   else if(PENDING>0){ txt='🔄 بيتزامن...'; cls='warn'; title='جاري رفع التعديلات'; }
+   else { txt='🟢 متزامن'; cls='paid'; title='كل التعديلات اتحفظت'; }
+   el.style.display=''; el.className='pill '+cls; el.textContent=txt; el.title=title;
+@@ -92,7 +118,8 @@ async function loadData(){
+   LOAD_OK = false; stopRealtimeSync();
+   try{
+     const ref = userRef();
+-    const snap = await ref.get();
++    STALE_LOAD = false;
++    const snap = await getFresh(ref);
+     const d = snap.exists ? snap.data() : {};
+     GROUPS = Array.isArray(d.groups) ? d.groups : [];
+     SETTINGS = Object.assign({...DEFAULT_SETTINGS}, d.settings || {});
+@@ -100,7 +127,7 @@ async function loadData(){
+     const baseMeta = { groups:d.groups||[], activeSession:d.activeSession||null, sessions:d.sessions||[], settings:d.settings||{} };
+ 
+     if(Number(d.schemaVersion) >= 2){
+-      const qs = await studentsCol().get();
++      const qs = await getFresh(studentsCol());
+       DATA = qs.docs.map(x=>{ const o = x.data(); if(!o.id) o.id = x.id; return o; });
+       STORAGE_MODE = 'v2';
+     }else{
+@@ -118,6 +145,8 @@ async function loadData(){
+       }else{
+         // حصة اتفتحت يوم سابق ومتقفلتش — لا نحذفها ولا نصفّرها أبدًا، ننقلها لقائمة "الحصص القابلة للاستكمال"
+         const rec = normalizeSessionRecord(raw);
++        // #6: نحفظ تاريخ اليوم اللي اتفتحت فيه الحصة عشان ميضيعش (كانت days فاضية)
++        if(rec && raw.date && !rec.days.includes(raw.date)) rec.days.push(raw.date);
+         if(rec && !SESSIONS.some(x=>x.id===rec.id)) SESSIONS.push(rec);
+         ACTIVE_SESSION = null;
+       }
+@@ -125,7 +154,8 @@ async function loadData(){
+       ACTIVE_SESSION = null;
+     }
+ 
+-    SAVED.students = new Map(DATA.concat(ARCHIVE).map(s=>[s.id, canon(s)]));
++    SAVED.students = new Map(); SAVED.objs = new Map(); FORCE_SET.clear();
++    DATA.concat(ARCHIVE).forEach(s=> setSaved(s.id, s));
+     SAVED.meta = {}; META_KEYS.forEach(k=> SAVED.meta[k] = canon(baseMeta[k]));
+     LOAD_OK = true;
+   }catch(e){
+@@ -135,6 +165,7 @@ async function loadData(){
+     return;
+   }
+   setSync();
++  if(STALE_LOAD) showToast('⚠ السيرفر مردّش — البيانات المعروضة من نسخة الجهاز. التعديلات هتتزامن لما الاتصال يرجع.');
+   updateArchiveTab();
+   startRealtimeSync();
+   maybeAutoBackup();
+@@ -199,6 +230,59 @@ async function saveLegacy(){
+   if(navigator.onLine) await withTimeout(p, 4000);
+ }
+ 
++const MAP_FIELDS = ['attendance','payments','notified'];
++const isPlainMap = o => o && typeof o==='object' && !Array.isArray(o);
++const eqv = (a,b)=> canon(a===undefined?null:a) === canon(b===undefined?null:b);
++// #1: بدل ما نكتب مستند الطالب كله، نكتب الحقول اللي اتغيّرت بس (attendance.<تاريخ> و payments.<شهر> ...)
++function buildStudentUpdate(cur, base){
++  const FP = firebase.firestore.FieldPath, DEL = firebase.firestore.FieldValue.delete();
++  const out = [];
++  new Set([...Object.keys(cur), ...Object.keys(base)]).forEach(k=>{
++    if(k==='id') return;
++    const cv = cur[k], bv = base[k];
++    if(eqv(cv,bv)) return;
++    if(MAP_FIELDS.includes(k) && isPlainMap(cv) && isPlainMap(bv)){
++      new Set([...Object.keys(cv), ...Object.keys(bv)]).forEach(x=>{
++        if(eqv(cv[x], bv[x])) return;
++        out.push({ k, fp:new FP(k,x), v: cv[x]===undefined ? DEL : cv[x] });
++      });
++    }else{
++      out.push({ k, fp:new FP(k), v: cv===undefined ? DEL : cv });
++    }
++  });
++  return out;
++}
++const gradesHaveIds = a => Array.isArray(a) && a.every(g=>g && g.id);
++// الدرجات (مصفوفة): ندمج مع اللي على السيرفر بالمعرّف داخل Transaction بدل ما نمسح درجات جهاز تاني
++async function mergeGradesTx(id, baseG, curG, fullObj){
++  const ref = studentsCol().doc(id);
++  const B = new Map((baseG||[]).map(g=>[g.id,g])), C = new Map((curG||[]).map(g=>[g.id,g]));
++  await db.runTransaction(async tx=>{
++    const snap = await tx.get(ref);
++    if(!snap.exists){ tx.set(ref, fullObj); return; }
++    const sv = snap.data().grades;
++    const out = (Array.isArray(sv) ? sv : []).filter(g=> !(g && g.id && B.has(g.id) && !C.has(g.id)));   // اللي اتشال محليًا
++    C.forEach((g,gid)=>{
++      const i = out.findIndex(x=>x && x.id===gid);
++      if(i>=0){ if(B.has(gid) && !eqv(B.get(gid), g)) out[i] = g; }
++      else if(!B.has(gid)) out.push(g);            // درجة جديدة
++    });
++    tx.update(ref, { grades: out });
++  });
++}
++function mergeRemoteIntoLocal(local, base, remote){
++  new Set([...Object.keys(local), ...Object.keys(base||{}), ...Object.keys(remote)]).forEach(k=>{
++    if(MAP_FIELDS.includes(k) && isPlainMap(local[k]||{}) && isPlainMap(remote[k]||{})){
++      const lm = local[k] || {}, bm = (base && base[k]) || {}, rm = remote[k] || {};
++      new Set([...Object.keys(lm), ...Object.keys(bm), ...Object.keys(rm)]).forEach(x=>{
++        if(eqv(lm[x], bm[x])){ if(rm[x]===undefined) delete lm[x]; else lm[x] = clone(rm[x]); }   // محدش عدّلها محليًا: ناخد اللي من السيرفر
++      });
++      local[k] = lm; return;
++    }
++    if(eqv(local[k], base && base[k])){ if(remote[k]===undefined) delete local[k]; else local[k] = clone(remote[k]); }
++  });
++}
++
+ async function saveV2(){
+   const col = studentsCol(), ref = userRef();
+   const sets = [], dels = [], seen = new Set();
+@@ -213,36 +297,63 @@ async function saveV2(){
+   META_KEYS.forEach(k=>{
+     const v = mp[k]===undefined ? null : mp[k];
+     const js = canon(v);
+-    if(SAVED.meta[k] !== js) metaChanged[k] = { v:JSON.parse(JSON.stringify(v)), js };
++    if(SAVED.meta[k] !== js) metaChanged[k] = { v:clone(v), js };
+   });
+   const mKeys = Object.keys(metaChanged);
+   if(!sets.length && !dels.length && !mKeys.length) return;
+ 
+-  const ops = sets.map(([id,js])=>({ t:'set', id, data:JSON.parse(js) })).concat(dels.map(id=>({ t:'del', id })));
++  const prev = new Map();     // للتراجع لو الحفظ فشل
++  const ops = [], txJobs = [];
++  sets.forEach(([id,js])=>{
++    const cur = JSON.parse(js), base = SAVED.objs.get(id);
++    prev.set(id, { js:SAVED.students.get(id), obj:base });
++    if(!base || FORCE_SET.has(id)){ ops.push({ t:'set', id, data:cur }); return; }
++    let pairs = buildStudentUpdate(cur, base);
++    const gp = pairs.filter(p=>p.k==='grades');
++    if(gp.length && navigator.onLine && gradesHaveIds(cur.grades) && gradesHaveIds(base.grades)){
++      txJobs.push({ id, base:base.grades, cur:cur.grades, full:cur });
++      pairs = pairs.filter(p=>p.k!=='grades');
++    }
++    if(pairs.length) ops.push({ t:'upd', id, pairs });
++  });
++  dels.forEach(id=>{ prev.set(id, { js:SAVED.students.get(id), obj:SAVED.objs.get(id) }); ops.push({ t:'del', id }); });
++
+   const promises = [];
++  // الدرجات الأول (Transaction) عشان لو المستند اتمسح يتعمل من جديد قبل التحديثات التانية
++  const txP = txJobs.map(j=> withTimeout(mergeGradesTx(j.id, j.base, j.cur, j.full), 8000).catch(async err=>{
++    console.warn('grades merge failed, falling back', err);
++    await ref.collection('students').doc(j.id).set({ grades:j.cur }, { merge:true });
++  }));
+   for(let i=0;i<ops.length;i+=400){
+     const b = db.batch();
+-    ops.slice(i,i+400).forEach(o=> o.t==='set' ? b.set(col.doc(o.id), o.data) : b.delete(col.doc(o.id)));
++    ops.slice(i,i+400).forEach(o=>{
++      const d = col.doc(o.id);
++      if(o.t==='set') b.set(d, o.data);
++      else if(o.t==='del') b.delete(d);
++      else b.update(d, ...o.pairs.flatMap(p=>[p.fp, p.v]));
++    });
+     promises.push(b.commit());
+   }
+   if(mKeys.length){
+     const payload = {}; mKeys.forEach(k=> payload[k] = metaChanged[k].v);
+     promises.push(ref.set(payload, { merge:true }));
+   }
+-  // نسجّل الحالة الجديدة فورًا (التخزين المحلي بيضمن إن الكتابة هتوصل) — ولو فشلت بنرجّعها للإعادة
+-  sets.forEach(([id,js])=> SAVED.students.set(id, js));
+-  dels.forEach(id=> SAVED.students.delete(id));
++  // نسجّل الحالة الجديدة فورًا (التخزين المحلي بيضمن إن الكتابة هتوصل) — ولو فشلت بنرجّع الحالة القديمة للإعادة
++  sets.forEach(([id,js])=>{ setSaved(id, JSON.parse(js)); FORCE_SET.delete(id); });
++  dels.forEach(id=> delSaved(id));
+   mKeys.forEach(k=> SAVED.meta[k] = metaChanged[k].js);
+   PENDING++; setSync();
+-  const all = Promise.all(promises).then(()=>{ PENDING--; SAVE_RETRIES = 0; setSync(); }).catch(err=>{
++  const all = Promise.all(txP.concat(promises)).then(()=>{ PENDING--; SAVE_RETRIES = 0; setSync(); }).catch(err=>{
+     PENDING--; console.error('save failed', err);
+-    sets.forEach(([id])=> SAVED.students.delete(id));
+-    dels.forEach(id=> SAVED.students.set(id, '__retry_delete__'));
++    prev.forEach((p,id)=>{
++      if(p.obj){ SAVED.students.set(id, p.js); SAVED.objs.set(id, p.obj); } else delSaved(id);
++      if(err && err.code==='not-found') FORCE_SET.add(id);       // المستند اتمسح من السيرفر: نكتبه كامل
++    });
+     mKeys.forEach(k=> delete SAVED.meta[k]);
+     setSync();
+     if(SAVE_RETRIES++ < 5){
+-      showToast('⚠ تعذّر رفع بعض التعديلات — هنحاول تاني تلقائيًا');
+-      setTimeout(()=>saveData(), 15000);
++      if(!(err && err.code==='not-found')) showToast('⚠ تعذّر رفع بعض التعديلات — هنحاول تاني تلقائيًا');
++      setTimeout(()=>saveData(), (err && err.code==='not-found') ? 500 : 15000);
+     }else{
+       showToast('⚠ التعديلات متحفظتش على السيرفر — راجع قواعد Firestore والاتصال');
+     }
+@@ -251,8 +362,11 @@ async function saveV2(){
+ }
+ 
+ /* ---- مزامنة لحظية بين الأجهزة (على مستوى الطالب) ---- */
+-let unsubStudents = null, refreshTimer = null;
+-function stopRealtimeSync(){ if(unsubStudents){ try{ unsubStudents(); }catch(e){} unsubStudents = null; } }
++let unsubStudents = null, unsubMeta = null, refreshTimer = null;
++function stopRealtimeSync(){
++  if(unsubStudents){ try{ unsubStudents(); }catch(e){} unsubStudents = null; }
++  if(unsubMeta){ try{ unsubMeta(); }catch(e){} unsubMeta = null; }
++}
+ function locateStudent(id){
+   let i = DATA.findIndex(s=>s.id===id);
+   if(i>=0) return { arr:DATA, i, archived:false };
+@@ -271,27 +385,49 @@ function startRealtimeSync(){
+       const local = loc ? loc.arr[loc.i] : null;
+       const clean = local ? canon(local)===SAVED.students.get(id) : true;   // false = عليه تعديل لسه ما اترفعش
+       if(ch.type === 'removed'){
+-        if(local && clean){ loc.arr.splice(loc.i,1); SAVED.students.delete(id); changed = true; }
++        if(local && clean){ loc.arr.splice(loc.i,1); delSaved(id); changed = true; }
+         return;
+       }
+       const data = ch.doc.data(); if(!data.id) data.id = id;
+-      const js = canon(data), wantArchive = !!data.archived;
+-      if(!local){ (wantArchive?ARCHIVE:DATA).push(data); SAVED.students.set(id, js); changed = true; }
+-      else if(clean && js !== SAVED.students.get(id)){
+-        Object.keys(local).forEach(k=> delete local[k]);
+-        Object.assign(local, data);
+-        if(wantArchive !== loc.archived){ loc.arr.splice(loc.i,1); (wantArchive?ARCHIVE:DATA).push(local); }
+-        SAVED.students.set(id, canon(local)); changed = true;
+-      }
++      const js = canon(data);
++      if(!local){ (data.archived?ARCHIVE:DATA).push(data); setSaved(id, data); changed = true; return; }
++      if(js === SAVED.students.get(id)) return;           // مفيش جديد
++      // دمج ثلاثي: اللي اتغيّر على السيرفر وماعدّلتوش محليًا ييجي، وتعديلاتك المحلية تفضل (#1)
++      mergeRemoteIntoLocal(local, SAVED.objs.get(id), data);
++      setSaved(id, data);                                  // الأساس الجديد = حالة السيرفر
++      if(!!local.archived !== loc.archived){ loc.arr.splice(loc.i,1); (local.archived?ARCHIVE:DATA).push(local); }
++      changed = true;
+     });
+     if(changed){ updateArchiveTab(); clearTimeout(refreshTimer); refreshTimer = setTimeout(softRefresh, 400); }
+   }, err=> console.warn('realtime sync error', err && err.code));
++  startMetaSync();
++}
++// #4: مزامنة المجموعات والحصص والإعدادات بين الأجهزة (كانت الأجهزة التانية مبتشوفهاش)
++function startMetaSync(){
++  unsubMeta = userRef().onSnapshot(snap=>{
++    if(!snap.exists || snap.metadata.hasPendingWrites) return;
++    const d = snap.data(); let changed = false;
++    const rs = Number((d.settings||{}).receiptSeq)||0;
++    if(rs > (Number(SETTINGS.receiptSeq)||0)){ SETTINGS.receiptSeq = rs; }   // أرقام الإيصالات: ناخد الأكبر دايمًا
++    [['groups',()=>GROUPS,v=>{ GROUPS = Array.isArray(v)?v:[]; }],
++     ['sessions',()=>SESSIONS,v=>{ SESSIONS = Array.isArray(v)?v.map(normalizeSessionRecord).filter(Boolean):[]; }],
++     ['settings',()=>SETTINGS,v=>{ const r = Number(SETTINGS.receiptSeq)||0; SETTINGS = Object.assign({...DEFAULT_SETTINGS}, v||{}); SETTINGS.receiptSeq = Math.max(r, Number(SETTINGS.receiptSeq)||0); }]
++    ].forEach(([k,get,apply])=>{
++      const remote = d[k]===undefined ? (k==='settings'?{}:[]) : d[k];
++      const rjs = canon(remote);
++      if(rjs === SAVED.meta[k]) return;                       // مفيش جديد من السيرفر
++      const localClean = canon(get())===SAVED.meta[k] || (k==='sessions' && canon(get().map(x=>({...x})))===SAVED.meta[k]);
++      if(!localClean) return;                                  // عندك تعديل لسه ما اترفعش
++      apply(remote); SAVED.meta[k] = rjs; changed = true;
++    });
++    if(changed){ clearTimeout(refreshTimer); refreshTimer = setTimeout(softRefresh, 400); }
++  }, err=> console.warn('meta sync error', err && err.code));
+ }
+ function softRefresh(){
+   if(document.querySelector('.overlay')){ refreshTimer = setTimeout(softRefresh, 3000); return; }   // مفيش تحديث والنافذة مفتوحة
+   const vis = id => { const el = document.getElementById(id); return el && el.style.display !== 'none'; };
+   try{
+-    if(vis('groupsView')) renderDashboardStats();
++    if(vis('groupsView')){ renderDashboardStats(); try{ renderGroupsList(); }catch(e){} }
+     else if(vis('groupView') && IN_SESSION_UI){ renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList(); }
+     else if(vis('groupView')){ renderGroupStudentList(); renderGroupStats(); renderGroupPayments(); }
+     else if(vis('incomeView')) renderIncomeData();
+@@ -353,6 +489,40 @@ function showToast(msg){
+   showToast._h = setTimeout(()=>t.classList.remove('show'), 1800);
+ }
+ function getGroup(id){ return GROUPS.find(g=>g.id===id); }
++/* ---- #7: الحصص المعلّقة ليها نافذة زمنية (7 أيام) ---- */
++const SESSION_MAX_DAYS = 7;
++function sessionAgeDays(rec){
++  const first = (rec.days||[]).slice().sort()[0] || dateKeyFromIso(rec.createdAt || rec.openedAt);
++  if(!first) return 0;
++  return Math.max(0, Math.floor((new Date(todayKey()+'T12:00:00') - new Date(first+'T12:00:00'))/864e5));
++}
++function sessionWindowStart(){
++  const d = new Date(); d.setDate(d.getDate()-SESSION_MAX_DAYS);
++  return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
++}
++/* ---- #6: لو الجهاز فضل مفتوح بعد منتصف الليل، التاريخ بيتحدّث وأيام الحصة القديمة بتتحفظ ---- */
++function ensureSessionDate(){
++  if(!ACTIVE_SESSION) return;
++  const t = todayKey();
++  if(ACTIVE_SESSION.date && ACTIVE_SESSION.date !== t){
++    ACTIVE_SESSION.days = Array.from(new Set([...(ACTIVE_SESSION.days||[]), ACTIVE_SESSION.date]));
++    ACTIVE_SESSION.date = t;
++    showToast('📅 التاريخ اتغيّر — الحصة اتحسبت على يوم جديد');
++  }
++}
++/* ---- #5: نقل الطالب بيتسجّل في groupHistory عشان المستحقات القديمة متتغيّرش ---- */
++function recordGroupChange(s, newGid){
++  const oldGid = s.groupId || null; newGid = newGid || null;
++  if(oldGid === newGid){ return false; }
++  s.groupHistory = Array.isArray(s.groupHistory) ? s.groupHistory : [];
++  s.groupHistory.push({ groupId: oldGid, to: todayKey(), at: new Date().toISOString() });
++  s.groupId = newGid;
++  return true;
++}
++function studentGroupAtMonth(s, ym){
++  const h = (s.groupHistory||[]).filter(x=>x && x.to && String(x.to).slice(0,7) > ym).sort((a,b)=>String(a.to).localeCompare(String(b.to)));
++  return getGroup(h.length ? h[0].groupId : s.groupId);
++}
+ function groupLabel(g){
+   if(!g) return '';
+   const days = (g.days&&g.days.length) ? g.days.join('-') : '';
+@@ -455,6 +625,9 @@ function renderDashboardStats(){
+   DATA.forEach(s=>{
+     monthlyIncome += payInfo(s, ym).received;
+   });
++  // المحصّل فعليًا حسب تاريخ الاستلام (مختلف عن "حسب شهر الاستحقاق" لو فيه متأخرات اتدفعت)
++  let collectedNow = 0;
++  DATA.forEach(s=> Object.keys(s.payments||{}).forEach(m=> payInfo(s, m).entries.forEach(en=>{ if(String(en.date||'').startsWith(ym)) collectedNow += Number(en.amount)||0; })));
+   let present = 0, absent = 0;
+   DATA.forEach(s=>{
+     const att = s.attendance || {};
+@@ -476,7 +649,11 @@ function renderDashboardStats(){
+     </div>
+     <div class="dash-card">
+       <div class="dash-icon income">💰</div>
+-      <div class="dash-info"><div class="dash-num">${monthlyIncome.toLocaleString('ar-EG')} ج.م</div><div class="dash-lbl">دخل هذا الشهر</div></div>
++      <div class="dash-info"><div class="dash-num">${monthlyIncome.toLocaleString('ar-EG')} ج.م</div><div class="dash-lbl">دخل هذا الشهر (حسب الاستحقاق)</div></div>
++    </div>
++    <div class="dash-card">
++      <div class="dash-icon income">🧾</div>
++      <div class="dash-info"><div class="dash-num">${collectedNow.toLocaleString('ar-EG')} ج.م</div><div class="dash-lbl">اتحصّل فعليًا هذا الشهر (حسب التاريخ)</div></div>
+     </div>
+     <div class="dash-card">
+       <div class="dash-icon attendance">📅</div>
+@@ -524,7 +701,7 @@ function renderGroupsList(){
+     const paid = members.filter(s=>s.payments && s.payments[ym] && s.payments[ym].paid).length;
+     const pct = members.length ? Math.round((paid/members.length)*100) : 0;
+     return `
+-    <div class="group-card" data-id="${g.id}">
++    <div class="group-card" data-id="${escapeHtml(g.id)}">
+       <div class="gcard-top">
+         <div class="gcard-icon">📚</div>
+         <div>
+@@ -676,17 +853,39 @@ function openNewSessionModal(){
+   ov.innerHTML=`<div class="modal"><h3>▶ بدء حصة جديدة</h3>
+     <p style="font-size:13px;color:var(--ink-soft);">اختار كل المجموعات اللي هتحضر في نفس الحصة.</p>
+     <div class="field"><label>المجموعات</label><div id="sessionGroups" style="display:flex;flex-direction:column;gap:8px;">
+-      ${GROUPS.map(g=>`<label style="display:flex;align-items:center;gap:8px;background:#1f2330;border:1px solid var(--rule);padding:10px;border-radius:8px;cursor:pointer;"><input type="checkbox" value="${g.id}"> <b>${escapeHtml(g.name)}</b><span style="margin-right:auto;color:var(--ink-soft);font-size:11px;">${escapeHtml(groupLabel(g))}</span></label>`).join('')}
++      ${GROUPS.map(g=>{
++        const hasDays = Array.isArray(g.days) && g.days.length;
++        const due = hasDays && isGroupScheduledOnDate(g, todayKey());
++        const tag = !hasDays ? '<span class="pill warn">بدون جدول</span>' : due ? '<span class="pill paid">اليوم</span>' : '<span class="pill warn">مش اليوم</span>';
++        return `<label style="display:flex;align-items:center;gap:8px;background:var(--surface-2);border:1px solid var(--rule);padding:10px;border-radius:8px;cursor:pointer;"><input type="checkbox" value="${escapeHtml(g.id)}" ${due?'checked':''}> <b>${escapeHtml(g.name)}</b> ${tag}<span style="margin-right:auto;color:var(--ink-soft);font-size:11px;">${escapeHtml(groupLabel(g))}</span></label>`;
++      }).join('')}
+     </div></div>
++    <div id="sessBanner" class="scan-hint" style="text-align:right;margin-top:8px;"></div>
+     <div class="modal-actions"><button class="btn outline" id="cancelSession">إلغاء</button><button class="btn gold" id="confirmSession">بدء الحصة</button></div>
+   </div>`;
+   document.body.appendChild(ov);
+   ov.querySelector('#cancelSession').onclick=()=>ov.remove();
+   ov.addEventListener('click',e=>{if(e.target===ov)ov.remove();});
++  const updBanner = ()=>{
++    const ids = [...ov.querySelectorAll('#sessionGroups input:checked')].map(x=>x.value);
++    const gs = ids.map(getGroup).filter(Boolean), t = todayKey();
++    const noSched = gs.filter(g=>!(Array.isArray(g.days)&&g.days.length));
++    const due = gs.filter(g=>Array.isArray(g.days)&&g.days.length&&isGroupScheduledOnDate(g,t));
++    const later = gs.filter(g=>Array.isArray(g.days)&&g.days.length&&!isGroupScheduledOnDate(g,t));
++    const nm = a=>a.map(g=>g.name).join('، ');
++    let msg = '';
++    if(!gs.length) msg = '';
++    else if(!due.length && !noSched.length) msg = `لا توجد مجموعة موعدها النهارده — الحصة هتفضل قيد الاستكمال ومش هيتسجّل غياب لحد.`;
++    else if(later.length) msg = `النهارده: ${nm(due.concat(noSched))}. مش النهارده: ${nm(later.map(g=>({name:g.name+' ('+(g.days||[]).join('-')+')'})))}. الحصة هتفضل قيد الاستكمال لحد يوم الباقي، ومش هيتسجّل غياب لطلابهم قبل كده.`;
++    else msg = `كل المجموعات موعدها النهارده — الحصة هتتقفل بالكامل عند الإغلاق.`;
++    if(noSched.length) msg += `\n⚠ ${nm(noSched)}: مفيش جدول أيام، فهتتحسم (غياب) عند أول إغلاق مهما كان اليوم.`;
++    ov.querySelector('#sessBanner').textContent = msg;
++  };
++  ov.querySelector('#sessionGroups').addEventListener('change', updBanner); updBanner();
+   ov.querySelector('#confirmSession').onclick=async()=>{
+     const groupIds=[...ov.querySelectorAll('input:checked')].map(x=>x.value);
+     if(!groupIds.length){showToast('اختار مجموعة واحدة على الأقل');return;}
+-    ACTIVE_SESSION={id:uid('session'),date:todayKey(),groupIds,openedAt:new Date().toISOString(),days:[],resolvedGroupIds:[]};
++    ACTIVE_SESSION={id:uid('session'),date:todayKey(),groupIds,openedAt:new Date().toISOString(),days:[todayKey()],resolvedGroupIds:[]};
+     await saveData(); ov.remove(); pushCurrentView(); renderSessionView();
+   };
+ }
+@@ -699,11 +898,13 @@ function openContinueSessionModal(pending){
+     <div style="display:flex;flex-direction:column;gap:8px;">
+       ${pending.map(rec=>{
+         const lbl = sessionLabel(rec);
+-        return `<button class="btn outline continuePick" data-id="${rec.id}" style="text-align:right;display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:12px;">
++        const age = sessionAgeDays(rec), stale = age > SESSION_MAX_DAYS;
++        return `<div style="display:flex;flex-direction:column;gap:4px;"><button class="btn outline continuePick" data-id="${escapeHtml(rec.id)}" style="text-align:right;display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:12px;${stale?'border-color:var(--red);':''}">
+           <b>حصة ${lbl.firstDay}</b>
+           <span style="font-size:12px;color:var(--ink-soft);">المجموعات: ${lbl.names}</span>
+           <span style="font-size:11px;color:var(--gold);">قيد الاستكمال — اشتغلت فيها ${lbl.daysCount} يوم لحد دلوقتي</span>
+-        </button>`;
++          ${stale?`<span style="font-size:11px;color:var(--red);">⚠ الحصة دي عمرها ${age} يوم — استكمالها ممكن يخفي غياب</span>`:''}
++        </button>${stale?`<button class="btn outline small endStale" data-id="${escapeHtml(rec.id)}">🗑 إنهاء الحصة دي بدون تسجيل غياب</button>`:''}</div>`;
+       }).join('')}
+     </div>
+     <div class="modal-actions"><button class="btn outline" id="cancelSession">إلغاء</button></div>
+@@ -711,10 +912,21 @@ function openContinueSessionModal(pending){
+   document.body.appendChild(ov);
+   ov.addEventListener('click',e=>{if(e.target===ov)ov.remove();});
+   ov.querySelector('#cancelSession').onclick=()=>ov.remove();
++  ov.querySelectorAll('.endStale').forEach(b=>{
++    b.onclick = async ()=>{
++      if(!confirm('هتتقفل الحصة دي نهائيًا من غير ما يتسجّل غياب لأي طالب فيها. متأكد؟')) return;
++      SESSIONS = SESSIONS.filter(x=>x.id!==b.dataset.id);
++      await saveData(); ov.remove(); showToast('تم إنهاء الحصة القديمة');
++      const left = SESSIONS.filter(x=>x.status==='pending');
++      if(left.length) openContinueSessionModal(left); else openNewSessionModal();
++    };
++  });
+   ov.querySelectorAll('.continuePick').forEach(b=>{
+     b.onclick = async ()=>{
+       const rec = SESSIONS.find(x=>x.id===b.dataset.id);
+       if(!rec) return;
++      const age = sessionAgeDays(rec);
++      if(age > SESSION_MAX_DAYS && !confirm(`الحصة دي عمرها ${age} يوم. أي طالب حضر في أيام أقدم من ${SESSION_MAX_DAYS} أيام هيتحسب غايب لو مجاش دلوقتي. تكمّل؟`)) return;
+       SESSIONS = SESSIONS.filter(x=>x.id!==rec.id);
+       ACTIVE_SESSION = { id:rec.id, groupIds:rec.groupIds, date:todayKey(), openedAt:new Date().toISOString(), days:rec.days||[], resolvedGroupIds:rec.resolvedGroupIds||[] };
+       await saveData();
+@@ -726,8 +938,18 @@ function openContinueSessionModal(pending){
+   });
+ }
+ 
++function markGroupResolvedEverywhere(gid){
++  if(ACTIVE_SESSION && ACTIVE_SESSION.groupIds.includes(gid)){
++    ACTIVE_SESSION.resolvedGroupIds = Array.from(new Set([...(ACTIVE_SESSION.resolvedGroupIds||[]), gid]));
++  }
++  SESSIONS = SESSIONS.map(r=>{
++    if(r.groupIds.includes(gid)) r.resolvedGroupIds = Array.from(new Set([...(r.resolvedGroupIds||[]), gid]));
++    return r;
++  }).filter(r=> !r.groupIds.every(g=>(r.resolvedGroupIds||[]).includes(g)));
++}
+ function renderSessionView(){
+   if(!ACTIVE_SESSION){showView('groups');renderGroupsList();return;}
++  ensureSessionDate();
+   currentGroupId=null; showView('group'); IN_SESSION_UI=true;
+   const names=ACTIVE_SESSION.groupIds.map(id=>getGroup(id)?.name).filter(Boolean);
+   const today=todayKey();
+@@ -790,7 +1012,7 @@ function renderSessionPresentList(){
+     const paid=s.payments && s.payments[ym] && s.payments[ym].paid;
+     const g=getGroup(s.groupId);
+     return `
+-    <div class="student-row" data-id="${s.id}">
++    <div class="student-row" data-id="${escapeHtml(s.id)}">
+       <div>
+         <div class="name">${escapeHtml(s.name)}</div>
+         <div class="meta">${g?escapeHtml(g.name):'بدون مجموعة'}${s.phone?(' &nbsp;|&nbsp; 📞 '+escapeHtml(s.phone)):''}</div>
+@@ -820,7 +1042,7 @@ function renderSessionPendingList(){
+     const g=getGroup(s.groupId);
+     const dayDue = isGroupScheduledOnDate(g, today);
+     return `
+-    <div class="student-row" data-id="${s.id}">
++    <div class="student-row" data-id="${escapeHtml(s.id)}">
+       <div>
+         <div class="name">${escapeHtml(s.name)}</div>
+         <div class="meta">${g?escapeHtml(g.name):'بدون مجموعة'}${s.phone?(' &nbsp;|&nbsp; 📞 '+escapeHtml(s.phone)):''}</div>
+@@ -834,10 +1056,14 @@ function renderSessionPendingList(){
+ }
+ 
+ async function closeActiveSession(){
++  ensureSessionDate();
+   const today = todayKey();
+   const members = DATA.filter(s => ACTIVE_SESSION.groupIds.includes(s.groupId));
+   const resolvedSoFar = ACTIVE_SESSION.resolvedGroupIds || [];
+-  const historyDates = Array.from(new Set([...(ACTIVE_SESSION.days||[]), today]));
++  const winStart = sessionWindowStart();
++  const allDays = Array.from(new Set([...(ACTIVE_SESSION.days||[]), today]));
++  const historyDates = allDays.filter(d=> d >= winStart);   // #7: حضور أقدم من 7 أيام مابيتحسبش
++  const droppedOld = allDays.length - historyDates.length;
+ 
+   // المجموعات اللي "يومها" هو النهارده، ولسه معملهاش حسم في هذه الحصة الأسبوعية
+   const newlyResolvedGroupIds = ACTIVE_SESSION.groupIds.filter(gid =>
+@@ -859,6 +1085,7 @@ async function closeActiveSession(){
+     (stillPendingGroupIds.length
+       ? `الحصة هتفضل "قيد الاستكمال" لحد ما ييجي يوم باقي المجموعات (${stillPendingGroupIds.map(id=>getGroup(id)?.name).filter(Boolean).join(' + ')}).\n`
+       : ``) +
++    (droppedOld ? `ملحوظة: ${droppedOld} يوم أقدم من ${SESSION_MAX_DAYS} أيام مش هيتحسب حضورهم في الحسم.\n` : ``) +
+     `متأكد؟`
+   );
+   if(!ok) return;
+@@ -875,7 +1102,7 @@ async function closeActiveSession(){
+     const rec = {
+       id: ACTIVE_SESSION.id,
+       groupIds: ACTIVE_SESSION.groupIds,
+-      days: historyDates,
++      days: allDays,
+       resolvedGroupIds,
+       status: 'pending',
+       createdAt: ACTIVE_SESSION.createdAt || ACTIVE_SESSION.openedAt || new Date().toISOString(),
+@@ -933,7 +1160,7 @@ function renderGroupView(){
+       ${g?`<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:flex-end;">
+         <button class="btn outline" id="gradesEntryBtn">📝 رصد درجات امتحان</button>
+         <button class="btn outline" id="examResultsBtn">📤 تنزيل نتيجة امتحان</button>
+-        <button class="btn outline" id="exportGroupExcelBtn">📊 تصدير كشف Excel</button>
++        <button class="btn outline" id="exportGroupExcelBtn">📊 كشف امتحان (Excel)</button>
+         <button class="btn outline" id="importStudentsBtn">⬆ استيراد طلاب من Excel</button>
+         <button class="btn outline" id="editPriceBtn">💵 سعر الاشتراك</button>
+         <button class="btn outline" id="editGroupBtn">✎ تعديل المجموعة</button>
+@@ -1003,15 +1230,16 @@ function renderGroupView(){
+       }
+ 
+       const ok = confirm(
+-        `${eligible.length} طالب مستحق عليهم الحضور اليوم.\\n` +
+-        `سيُسجل الغياب لـ ${notPresent.length} طالب فقط.\\n` +
+-        `الطلاب الذين ليس لديهم حصة اليوم لن يُسجل لهم غياب.\\nمتأكد؟`
++        `${eligible.length} طالب مستحق عليهم الحضور اليوم.\n` +
++        `سيُسجل الغياب لـ ${notPresent.length} طالب فقط.\n` +
++        `الطلاب الذين ليس لديهم حصة اليوم لن يُسجل لهم غياب.\nمتأكد؟`
+       );
+       if(!ok) return;
+       notPresent.forEach(s=>{
+         s.attendance = s.attendance || {};
+         s.attendance[today] = 'absent';
+       });
++      markGroupResolvedEverywhere(currentGroupId);   // #13: المجموعة اتحسمت، فمتتحسمش تاني من مسار الحصص
+       await saveData();
+       showToast(`تم إغلاق الحصة — اتسجّل غياب ${notPresent.length} طالب`);
+       renderGroupStudentList();
+@@ -1143,6 +1371,8 @@ function keepBarcodeFocus(){
+ }
+ 
+ function handleGroupScan(code){
++  setActiveStudent(null);   // #9: أي مسح جديد يلغي الطالب النشط القديم، فمسح فاشل مايسيبش الدفع السريع على طالب سابق
++  ensureSessionDate();
+   const box=document.getElementById('scanResult'); const s=DATA.find(x=>x.barcode===code);
+   if(!s){
+     const ar = ARCHIVE.find(x=>x.barcode===code);
+@@ -1160,7 +1390,10 @@ function handleGroupScan(code){
+   }
+   if(!IN_SESSION_UI && s.groupId!==currentGroupId){
+     const other=getGroup(s.groupId); box.innerHTML=`<div class="card scan-result-card warn"><p>⚠ الطالب <b>${escapeHtml(s.name)}</b> مسجّل في مجموعة تانية${other?(': '+escapeHtml(other.name)):''}.</p><div class="sr-actions"><button class="btn gold" id="moveHereBtn">انقله لهذه المجموعة وسجّل حضوره</button><button class="btn outline" id="viewAnywayBtn">عرض بياناته فقط</button></div></div>`;
+-    document.getElementById('moveHereBtn').onclick=async()=>{s.groupId=currentGroupId;markPresentToday(s);setActiveStudent(s);await saveData();renderScanResultCard(s,true);renderGroupStudentList();renderGroupStats();};
++    document.getElementById('moveHereBtn').onclick=async()=>{
++      const toG = getGroup(currentGroupId);
++      if(!confirm(`هتنقل "${s.name}" من ${other?other.name:'بدون مجموعة'} إلى ${toG?toG.name:'بدون مجموعة'}.\nسعره وجدول غيابه هيتغيّروا من الشهر ده. متأكد؟`)) return;
++      recordGroupChange(s,currentGroupId);markPresentToday(s);setActiveStudent(s);await saveData();renderScanResultCard(s,true);renderGroupStudentList();renderGroupStats();};
+     document.getElementById('viewAnywayBtn').onclick=()=>openProfile(s.id); return;
+   }
+   const alreadyPresent=(s.attendance||{})[todayKey()] === 'present';
+@@ -1385,8 +1618,8 @@ function renderNotifyList(items, dateKey){
+       const msg = buildParentMessage(s, it.streak, SETTINGS.includeGrades);
+       const sentAt = it.sent ? new Date(s.notified[it.key].at).toLocaleString('ar-EG',{day:'2-digit',month:'2-digit',hour:'2-digit',minute:'2-digit'}) : '';
+       const action = !it.phone
+-        ? `<button class="btn outline small notify-edit" data-id="${s.id}">✎ أضف رقم ولي الأمر</button>`
+-        : `<button class="btn ${it.sent?'outline':'gold'} small notify-send" data-id="${s.id}" data-key="${it.key}">${it.sent?'↻ إعادة الإرسال':'📲 ابعت على واتساب'}</button>`;
++        ? `<button class="btn outline small notify-edit" data-id="${escapeHtml(s.id)}">✎ أضف رقم ولي الأمر</button>`
++        : `<button class="btn ${it.sent?'outline':'gold'} small notify-send" data-id="${escapeHtml(s.id)}" data-key="${it.key}">${it.sent?'↻ إعادة الإرسال':'📲 ابعت على واتساب'}</button>`;
+       return `
+       <div class="card notify-card ${it.sent?'done':''}">
+         <div class="notify-top">
+@@ -1396,8 +1629,8 @@ function renderNotifyList(items, dateKey){
+           </div>
+           <div style="display:flex; gap:8px; flex-wrap:wrap;">
+             ${action}
+-            <button class="btn outline small notify-copy" data-id="${s.id}">📋 نسخ</button>
+-            <button class="btn outline small notify-skip" data-id="${s.id}">🔕 تجاهل</button>
++            <button class="btn outline small notify-copy" data-id="${escapeHtml(s.id)}">📋 نسخ</button>
++            <button class="btn outline small notify-skip" data-id="${escapeHtml(s.id)}">🔕 تجاهل</button>
+           </div>
+         </div>
+         <pre class="notify-msg">${escapeHtml(msg)}</pre>
+@@ -1419,7 +1652,7 @@ function renderNotifyList(items, dateKey){
+     b.onclick = async ()=>{
+       const it = byId(b.dataset.id); if(!it) return;
+       const msg = buildParentMessage(it.s, it.streak, SETTINGS.includeGrades);
+-      window.open(`https://wa.me/${it.phone}?text=${encodeURIComponent(msg)}`, '_blank');
++      window.open(`https://wa.me/${it.phone}?text=${encodeURIComponent(msg)}`, '_blank', 'noopener,noreferrer');
+       it.s.notified = it.s.notified || {};
+       it.s.notified[it.key] = { at: Date.now(), streak: it.streak.length, via: 'whatsapp' };
+       await saveData();
+@@ -1506,7 +1739,7 @@ function openGradesModal(group){
+         ${members.map(s=>`
+           <div class="grade-row" data-name="${escapeHtml(s.name.toLowerCase())}">
+             <span class="gname">${escapeHtml(s.name)}</span>
+-            <input type="number" class="gscore" data-id="${s.id}" min="0" step="0.5" placeholder="—">
++            <input type="number" class="gscore" data-id="${escapeHtml(s.id)}" min="0" step="0.5" placeholder="—">
+           </div>`).join('')}
+       </div>
+       <p class="scan-hint" id="gr_noMatch" style="display:none;">مفيش طالب بالاسم ده</p>
+@@ -1558,7 +1791,8 @@ function openGradesModal(group){
+     const date = ov.querySelector('#gr_date').value || todayKey();
+     if(!name){ showToast('اكتب اسم الامتحان'); return; }
+     if(!Number.isFinite(max) || max<=0){ showToast('اكتب درجة نهائية صحيحة'); return; }
+-    let n = 0, bad = 0;
++    let n = 0, bad = 0, dup = 0;
++    const entries = [];
+     inputs.forEach(inp=>{
+       const raw = inp.value.trim();
+       if(raw==='') return;
+@@ -1566,12 +1800,16 @@ function openGradesModal(group){
+       if(!Number.isFinite(score) || score<0 || score>max){ bad++; return; }
+       const s = DATA.find(x=>x.id===inp.dataset.id);
+       if(!s) return;
+-      s.grades = s.grades || [];
+-      s.grades.push({ id: uid('gr'), name, score, max, date });
+-      n++;
++      if((s.grades||[]).some(g=>legacyKey(g.name, g.date, g.max)===legacyKey(name, date, max))) dup++;
++      entries.push([s, score]);
+     });
+     if(bad){ showToast(`فيه ${bad} درجة غير صالحة (أكبر من النهاية العظمى أو مش رقم)`); return; }
+-    if(!n){ showToast('مدخلتش أي درجة'); return; }
++    if(!entries.length){ showToast('مدخلتش أي درجة'); return; }
++    if(dup && !confirm(`فيه ${dup} طالب ليهم درجة بالفعل في امتحان بنفس الاسم والتاريخ والدرجة النهائية.\nموافق = تحديث درجاتهم (مش تكرار).\nإلغاء = ارجع وغيّر الاسم أو التاريخ لو ده امتحان تاني.`)) return;
++    const examId = findExamIdFor(name, date, max) || uid('ex');
++    entries.forEach(([s, score])=>{ upsertGrade(s, { name, score, max, date, examId }); n++; });
++    // نوحّد معرّف الامتحان على أي درجات قديمة (من غير examId) بنفس الاسم/التاريخ/الدرجة لباقي طلاب المجموعة
++    members.forEach(m=> (m.grades||[]).forEach(g=>{ if(!g.examId && legacyKey(g.name, g.date, g.max)===legacyKey(name, date, max)) g.examId = examId; }));
+     await saveData();
+     ov.remove();
+     showToast(`تم رصد ${n} درجة ✔`);
+@@ -1600,8 +1838,8 @@ function renderProfileGrades(s){
+         </div>
+         <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+           <span class="pill ${cls}">${gr.score} / ${gr.max}${pct!==null?` — ${pct}%`:''}</span>
+-          ${phone ? `<button class="btn ${gr.notifiedAt?'outline':'gold'} small send-grade" data-gid="${gr.id}">${gr.notifiedAt?'↻ إعادة الإرسال':'📲 إرسال لولي الأمر'}</button>` : `<button class="btn outline small add-parent-phone" data-gid="${gr.id}">✎ أضف رقم ولي الأمر</button>`}
+-          <button class="btn outline small del-grade" data-gid="${gr.id}">حذف</button>
++          ${phone ? `<button class="btn ${gr.notifiedAt?'outline':'gold'} small send-grade" data-gid="${escapeHtml(gr.id)}">${gr.notifiedAt?'↻ إعادة الإرسال':'📲 إرسال لولي الأمر'}</button>` : `<button class="btn outline small add-parent-phone" data-gid="${escapeHtml(gr.id)}">✎ أضف رقم ولي الأمر</button>`}
++          <button class="btn outline small del-grade" data-gid="${escapeHtml(gr.id)}">حذف</button>
+         </div>
+       </div>`;
+     }).join('');
+@@ -1620,7 +1858,7 @@ function renderProfileGrades(s){
+         const ph = normalizePhone(s.parentPhone);
+         if(!ph){ showToast('رقم ولي الأمر غير صالح'); return; }
+         const msg = buildGradeMessage(s, gr);
+-        window.open(`https://wa.me/${ph}?text=${encodeURIComponent(msg)}`, '_blank');
++        window.open(`https://wa.me/${ph}?text=${encodeURIComponent(msg)}`, '_blank', 'noopener,noreferrer');
+         gr.notifiedAt = Date.now();
+         await saveData();
+         showToast('اتفتح واتساب — اضغط إرسال هناك');
+@@ -1661,16 +1899,38 @@ function openSingleGradeModal(s){
+     if(!name){ showToast('اكتب اسم الامتحان'); return; }
+     if(!Number.isFinite(max)||max<=0){ showToast('اكتب الدرجة النهائية'); return; }
+     if(!Number.isFinite(score)||score<0||score>max){ showToast('الدرجة غير صالحة'); return; }
+-    s.grades = s.grades || [];
+-    s.grades.push({ id: uid('gr'), name, score, max, date });
++    const res = upsertGrade(s, { name, score, max, date, examId: findExamIdFor(name, date, max) || uid('ex') });
+     await saveData();
+     ov.remove();
+-    showToast('تم حفظ الدرجة ✔');
++    showToast(res==='updated' ? 'اتحدّثت درجة الامتحان ده ✔' : 'تم حفظ الدرجة ✔');
+     renderProfileGrades(s);
+   };
+ }
+ 
++/* ---- #3: الامتحان ليه معرّف ثابت (examId)، وإعادة الرصد بتحدّث الدرجة بدل ما تكرّرها ---- */
++function gradeKey(g){ return g.examId || `${g.name}|||${g.date||''}|||${g.max}`; }
++function legacyKey(name, date, max){ return `${name}|||${date||''}|||${max}`; }
++function findExamIdFor(name, date, max){
++  const k = legacyKey(name, date, max);
++  for(const st of DATA.concat(ARCHIVE)){
++    for(const g of (st.grades||[])){ if(g.examId && legacyKey(g.name, g.date, g.max)===k) return g.examId; }
++  }
++  return null;
++}
++function upsertGrade(st, {name, score, max, date, examId}){
++  st.grades = st.grades || [];
++  const k = legacyKey(name, date, max);
++  const same = st.grades.filter(g=> (examId && g.examId===examId) || legacyKey(g.name, g.date, g.max)===k);
++  if(same.length){
++    const g = same[same.length-1];
++    g.score = score; g.name = name; g.date = date; g.max = max; g.examId = g.examId || examId;
++    return 'updated';
++  }
++  st.grades.push({ id: uid('gr'), name, score, max, date, examId });
++  return 'added';
++}
+ function markPresentToday(s){
++  ensureSessionDate();
+   s.attendance = s.attendance || {};
+   s.attendance[todayKey()] = 'present';
+ }
+@@ -1724,10 +1984,10 @@ function renderManualAttendance(){
+     const g=getGroup(s.groupId);
+     const present=(s.attendance||{})[today]==='present';
+     const btn = out
+-      ? `<button class="btn outline small manual-view-btn" data-id="${s.id}">عرض البيانات</button>`
++      ? `<button class="btn outline small manual-view-btn" data-id="${escapeHtml(s.id)}">عرض البيانات</button>`
+       : (present
+           ? `<span class="pill paid">✔ حاضر</span>`
+-          : `<button class="btn gold small manual-mark-btn" data-id="${s.id}">✔ حضور</button>`);
++          : `<button class="btn gold small manual-mark-btn" data-id="${escapeHtml(s.id)}">✔ حضور</button>`);
+     return `<div class="manual-item ${out?'out':''}">
+       <div>
+         <div class="name">${escapeHtml(s.name)}</div>
+@@ -1807,9 +2067,9 @@ function renderGroupStudentList(){
+     list.innerHTML = members.map(s=>{
+       const paid = s.payments && s.payments[ym] && s.payments[ym].paid;
+       return `
+-      <div class="student-row" data-id="${s.id}">
++      <div class="student-row" data-id="${escapeHtml(s.id)}">
+         <div style="display:flex; align-items:center; gap:12px;">
+-          <input type="checkbox" class="rowChk" data-id="${s.id}" ${selectedIds.has(s.id)?'checked':''} onclick="event.stopPropagation()">
++          <input type="checkbox" class="rowChk" data-id="${escapeHtml(s.id)}" ${selectedIds.has(s.id)?'checked':''} onclick="event.stopPropagation()">
+           <div>
+             <div class="name">${escapeHtml(s.name)}</div>
+             <div class="meta">📞 ${escapeHtml(s.phone||'—')} &nbsp;|&nbsp; كود: ${escapeHtml(s.barcode||'—')}${(()=>{const lg=studentGrades(s)[0]; return lg?` &nbsp;|&nbsp; 📝 ${escapeHtml(lg.name)}: ${lg.score}/${lg.max}`:'';})()}</div>
+@@ -1850,7 +2110,7 @@ function openBulkMoveModal(){
+       <div class="field"><label>انقلهم إلى</label>
+         <select id="bm_group">
+           <option value="">بدون مجموعة</option>
+-          ${GROUPS.map(g=>`<option value="${g.id}">${escapeHtml(g.name)}</option>`).join('')}
++          ${GROUPS.map(g=>`<option value="${escapeHtml(g.id)}">${escapeHtml(g.name)}</option>`).join('')}
+         </select>
+       </div>
+       <div class="modal-actions">
+@@ -1863,7 +2123,7 @@ function openBulkMoveModal(){
+   ov.querySelector('#bmCancel').onclick = ()=> ov.remove();
+   ov.querySelector('#bmConfirm').onclick = async ()=>{
+     const newGroupId = document.getElementById('bm_group').value || null;
+-    DATA.forEach(s=>{ if(selectedIds.has(s.id)) s.groupId = newGroupId; });
++    DATA.forEach(s=>{ if(selectedIds.has(s.id)) recordGroupChange(s, newGroupId); });
+     await saveData();
+     ov.remove();
+     selectedIds.clear();
+@@ -1890,7 +2150,7 @@ function openStudentModal(id, prefillBarcode, forcedGroupId){
+       <div class="field"><label>المجموعة</label>
+         <select id="f_group">
+           <option value="">بدون مجموعة</option>
+-          ${GROUPS.map(g=>`<option value="${g.id}" ${groupIdVal===g.id?'selected':''}>${escapeHtml(g.name)}</option>`).join('')}
++          ${GROUPS.map(g=>`<option value="${escapeHtml(g.id)}" ${groupIdVal===g.id?'selected':''}>${escapeHtml(g.name)}</option>`).join('')}
+         </select>
+       </div>
+       <div class="field"><label>رقم تليفون الطالب</label><input id="f_phone" value="${existing?escapeHtml(existing.phone||''):''}"></div>
+@@ -1959,7 +2219,8 @@ function openStudentModal(id, prefillBarcode, forcedGroupId){
+     const notifyParent = document.getElementById('f_notify').checked;
+     let savedId;
+     if(existing){
+-      Object.assign(existing, {name, barcode, groupId, phone, parentPhone, fee, notes, notifyParent});
++      Object.assign(existing, {name, barcode, phone, parentPhone, fee, notes, notifyParent});
++      recordGroupChange(existing, groupId);
+       savedId = existing.id;
+     }else{
+       savedId = uid('s');
+@@ -2041,7 +2302,7 @@ function renderProfile(id){
+       <div class="legend">
+         <span><i class="dot" style="background:var(--green-soft); border:1px solid var(--green);"></i>حاضر</span>
+         <span><i class="dot" style="background:var(--red-soft); border:1px solid var(--red);"></i>غائب</span>
+-        <span><i class="dot" style="background:#1f2330; border:1px solid var(--rule);"></i>لم يُسجَّل</span>
++        <span><i class="dot" style="background:var(--surface-2); border:1px solid var(--rule);"></i>لم يُسجَّل</span>
+       </div>
+     </div>
+ 
+@@ -2171,7 +2432,7 @@ function renderMonthsBody(){
+       const lastDate = gDates[gDates.length-1];
+       const absentNow = lastDate ? members.filter(s=>(s.attendance||{})[lastDate]==='absent').length : 0;
+       return `
+-      <div class="group-card" data-id="${g.id}">
++      <div class="group-card" data-id="${escapeHtml(g.id)}">
+         <div class="gcard-top">
+           <div class="gcard-icon">📅</div>
+           <div>
+@@ -2279,7 +2540,7 @@ function renderMonthsDayView(members, sessionDates){
+     return;
+   }
+   tbl.innerHTML = `<div class="student-list">` + absentToday.map(s=>`
+-    <div class="student-row" data-id="${s.id}">
++    <div class="student-row" data-id="${escapeHtml(s.id)}">
+       <div><div class="name">${escapeHtml(s.name)}</div><div class="meta">📞 ${escapeHtml(s.phone||'—')}</div></div>
+       <span class="pill unpaid">حصة ${sessionNum} — غائب</span>
+     </div>`).join('') + `</div>`;
+@@ -2532,11 +2793,11 @@ function groupPriceAt(g, ym){
+ function groupCurrentPrice(g){ return groupPriceAt(g, ymKey()); }
+ // المبلغ المستحق لطالب في شهر معيّن (سعر المجموعة الساري في الشهر ده، وإلا fee القديم)
+ function monthlyDue(s, ym){
+-  const gp = groupPriceAt(getGroup(s.groupId), ym);
++  const gp = groupPriceAt(studentGroupAtMonth(s, ym), ym);
+   return gp!=null ? gp : (Number(s.fee)||0);
+ }
+ function priceSource(s, ym){
+-  if(groupPriceAt(getGroup(s.groupId), ym)!=null) return 'group';
++  if(groupPriceAt(studentGroupAtMonth(s, ym), ym)!=null) return 'group';
+   return Number(s.fee)>0 ? 'student-legacy' : 'none';
+ }
+ // بيسجّل تغيير السعر في السجل (بدون حذف أي سجل قديم). بيرجّع false لو مفيش تغيير فعلي
+@@ -2544,6 +2805,9 @@ function setGroupPrice(g, price, from){
+   const prev = groupPriceAt(g, from);
+   if(prev!=null && prev===price) return false;
+   if(!Array.isArray(g.priceHistory)) g.priceHistory = [];
++  // أي سعر مسجّل من شهر أحدث كان هيغلب السعر الجديد، فبنشيله ونبلّغ
++  const newer = g.priceHistory.filter(h=>h && h.from > from);
++  if(newer.length){ g.priceHistory = g.priceHistory.filter(h=>!(h && h.from > from)); showToast(`اتشال ${newer.length} سعر مسجّل من شهور أحدث لأنه كان هيغلب السعر الجديد`); }
+   g.priceHistory.push({ from, price, prev, changedAt:new Date().toISOString() });
+   return true;
+ }
+@@ -2751,9 +3015,9 @@ function openPaymentModal(s, ym, onDone){
+         <div><div class="name">${(Number(e.amount)||0).toLocaleString('ar-EG')} ج.م ${e.no?`<span style="color:var(--ink-soft);font-size:11px;">إيصال #${String(e.no).padStart(4,'0')}</span>`:''}</div>
+           <div class="meta">📅 ${escapeHtml(e.date||'بدون تاريخ')}${e.note?` — ${escapeHtml(e.note)}`:''}</div></div>
+         <div style="display:flex; gap:6px;">
+-          <button class="btn outline small" data-act="print" data-id="${e.id}" title="طباعة إيصال">🧾</button>
+-          <button class="btn outline small" data-act="wa" data-id="${e.id}" title="إرسال الإيصال واتساب">📲</button>
+-          <button class="btn danger small" data-act="del" data-id="${e.id}" title="حذف الدفعة">🗑</button>
++          <button class="btn outline small" data-act="print" data-id="${escapeHtml(e.id)}" title="طباعة إيصال">🧾</button>
++          <button class="btn outline small" data-act="wa" data-id="${escapeHtml(e.id)}" title="إرسال الإيصال واتساب">📲</button>
++          <button class="btn danger small" data-act="del" data-id="${escapeHtml(e.id)}" title="حذف الدفعة">🗑</button>
+         </div>
+       </div>`).join('') : `<div class="empty" style="padding:10px;">مفيش دفعات متسجّلة للشهر ده</div>`;
+     ov.innerHTML = `
+@@ -2810,8 +3074,11 @@ function openPaymentModal(s, ym, onDone){
+         else if(btn.dataset.act==='wa') sendReceiptWhatsApp(s, ym, entry);
+         else if(btn.dataset.act==='del'){
+           if(!confirm('حذف الدفعة دي؟')) return;
++          s.auditLog = Array.isArray(s.auditLog) ? s.auditLog : [];
++          s.auditLog.push({ t:'payment-deleted', ym, amount:entry.amount, no:entry.no||null, date:entry.date||'', at:new Date().toISOString() });
++          if(s.auditLog.length > 100) s.auditLog = s.auditLog.slice(-100);
+           rec.entries = rec.entries.filter(x=>x.id!==entry.id);
+-          await commit('تم حذف الدفعة');
++          await commit('تم حذف الدفعة (اتسجّل في سجل التدقيق)');
+         }
+       };
+     });
+@@ -2827,7 +3094,7 @@ function receiptText(s, ym, e){
+ function sendReceiptWhatsApp(s, ym, e){
+   const ph = normalizePhone(s.parentPhone) || normalizePhone(s.phone);
+   if(!ph){ showToast('مفيش رقم صالح للواتساب للطالب ده'); return; }
+-  window.open(`https://wa.me/${ph}?text=${encodeURIComponent(receiptText(s, ym, e))}`, '_blank');
++  window.open(`https://wa.me/${ph}?text=${encodeURIComponent(receiptText(s, ym, e))}`, '_blank', 'noopener,noreferrer');
+ }
+ function printReceipt(s, ym, e){
+   const i = payInfo(s, ym), g = getGroup(s.groupId);
+@@ -2877,12 +3144,12 @@ function paymentTableRows(members, ym, withContacts){
+     const p = paidInfo(s, ym);
+     total += p.amount; if(p.paid) paidCount++;
+     return `<tr>
+-      <td data-prof="${s.id}" style="cursor:pointer;">${escapeHtml(s.name)}${withContacts?'':`<div style="color:var(--ink-soft);font-size:11px;">📞 ${escapeHtml(s.phone||'—')}</div>`}</td>
++      <td data-prof="${escapeHtml(s.id)}" style="cursor:pointer;">${escapeHtml(s.name)}${withContacts?'':`<div style="color:var(--ink-soft);font-size:11px;">📞 ${escapeHtml(s.phone||'—')}</div>`}</td>
+       ${withContacts?`<td>${escapeHtml(s.phone||'—')}</td><td>${escapeHtml(s.parentPhone||'—')}</td>`:''}
+       <td>${p.pill}</td>
+       <td class="amt">${p.amount>0 ? p.amount.toLocaleString('ar-EG')+' ج.م' : '—'}${p.partial?`<div style="color:var(--ink-soft);font-size:11px;font-weight:400;">من ${p.due} (متبقي ${p.remaining})</div>`:''}</td>
+       <td>${escapeHtml(p.dates)||'—'}</td>
+-      <td><button class="btn outline small" data-payid="${s.id}" title="تسجيل/تعديل دفعة">💳</button></td>
++      <td><button class="btn outline small" data-payid="${escapeHtml(s.id)}" title="تسجيل/تعديل دفعة">💳</button></td>
+     </tr>`;
+   }).join('');
+   return { rows, total, paidCount };
+@@ -3117,7 +3384,7 @@ function renderArrears(){
+   list.forEach(x=>{ (byGroup[x.key] = byGroup[x.key] || []).push(x); });
+   const groupName = k => k==='__none__' ? 'غير مصنّفين' : (getGroup(k)||{}).name || '—';
+   const keys = Object.keys(byGroup).sort((a,b)=>groupName(a).localeCompare(groupName(b),'ar'));
+-  const groupOpts = [`<option value="all">كل المجموعات</option>`].concat(GROUPS.map(g=>`<option value="${g.id}" ${arrState.group===g.id?'selected':''}>${escapeHtml(g.name)}</option>`))
++  const groupOpts = [`<option value="all">كل المجموعات</option>`].concat(GROUPS.map(g=>`<option value="${escapeHtml(g.id)}" ${arrState.group===g.id?'selected':''}>${escapeHtml(g.name)}</option>`))
+     .concat(DATA.some(s=>!s.groupId||!getGroup(s.groupId)) ? [`<option value="__none__" ${arrState.group==='__none__'?'selected':''}>غير مصنّفين</option>`] : []).join('');
+   view.innerHTML = `
+     <div class="section-title"><span>⏰ المتأخرات</span><div class="line"></div><button class="btn outline small" id="arrExportBtn">📥 تحميل Excel</button></div>
+@@ -3149,13 +3416,13 @@ function renderArrears(){
+                 <div class="name">${escapeHtml(x.s.name)}</div>
+                 <div class="meta">📞 ${escapeHtml(x.s.phone||'—')} &nbsp;|&nbsp; ولي الأمر: ${escapeHtml(x.s.parentPhone||'—')}</div>
+                 <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;">
+-                  ${x.owed.map(o=>`<span class="pill ${o.partial?'warn':'unpaid'}" data-pay="${x.s.id}" data-ym="${o.ym}" style="cursor:pointer;" title="دوس لتسجيل دفعة">${MONTHS[Number(o.ym.slice(5))-1]} — ${o.remaining}</span>`).join('')}
++                  ${x.owed.map(o=>`<span class="pill ${o.partial?'warn':'unpaid'}" data-pay="${escapeHtml(x.s.id)}" data-ym="${o.ym}" style="cursor:pointer;" title="دوس لتسجيل دفعة">${MONTHS[Number(o.ym.slice(5))-1]} — ${o.remaining}</span>`).join('')}
+                 </div>
+               </div>
+               <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+                 <span class="pill unpaid">متبقي ${x.total.toLocaleString('ar-EG')} ج.م</span>
+-                <button class="btn outline small" data-wa="${x.s.id}">📲 تذكير</button>
+-                <button class="btn outline small" data-prof="${x.s.id}">👤</button>
++                <button class="btn outline small" data-wa="${escapeHtml(x.s.id)}">📲 تذكير</button>
++                <button class="btn outline small" data-prof="${escapeHtml(x.s.id)}">👤</button>
+               </div>
+             </div>`).join('')}
+         </div>
+@@ -3175,7 +3442,7 @@ function renderArrears(){
+     const x = list.find(y=>y.s.id===b.dataset.wa); if(!x) return;
+     const ph = normalizePhone(x.s.parentPhone) || normalizePhone(x.s.phone);
+     if(!ph){ showToast('مفيش رقم صالح للواتساب للطالب ده'); return; }
+-    window.open(`https://wa.me/${ph}?text=${encodeURIComponent(buildPayReminder(x.s, x.owed))}`, '_blank');
++    window.open(`https://wa.me/${ph}?text=${encodeURIComponent(buildPayReminder(x.s, x.owed))}`, '_blank', 'noopener,noreferrer');
+   });
+ }
+ 
+@@ -3401,7 +3668,7 @@ function openRestoreModal(id, onDone, defaultGroupId){
+       <div class="modal-head"><h3>♻ استعادة ${escapeHtml(s.name)}</h3><button class="close" id="rsClose">×</button></div>
+       <div class="modal-body">
+         <div class="field"><label>يرجع لأنهي مجموعة؟</label>
+-          <select id="rsGroup"><option value="">بدون مجموعة</option>${GROUPS.map(g=>`<option value="${g.id}" ${g.id===preferred?'selected':''}>${escapeHtml(g.name)}</option>`).join('')}</select></div>
++          <select id="rsGroup"><option value="">بدون مجموعة</option>${GROUPS.map(g=>`<option value="${escapeHtml(g.id)}" ${g.id===preferred?'selected':''}>${escapeHtml(g.name)}</option>`).join('')}</select></div>
+         <label style="display:flex; align-items:flex-start; gap:8px; font-size:13px; color:var(--ink-soft);">
+           <input type="checkbox" id="rsGap" checked style="margin-top:3px;"> الشهور اللي كان فيها مؤرشف متتحسبش عليه متأخرات
+         </label>
+@@ -3492,9 +3759,9 @@ function renderArchive(){
+           <div class="meta">📞 ${escapeHtml(s.phone||'—')} &nbsp;|&nbsp; ولي الأمر: ${escapeHtml(s.parentPhone||'—')} &nbsp;|&nbsp; كود: ${escapeHtml(s.barcode||'—')}</div>
+         </div>
+         <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+-          <button class="btn gold small" data-restore="${s.id}">♻ استعادة</button>
+-          <button class="btn outline small" data-details="${s.id}">📄 تفاصيل</button>
+-          <button class="btn danger small" data-del="${s.id}">🗑 حذف نهائي</button>
++          <button class="btn gold small" data-restore="${escapeHtml(s.id)}">♻ استعادة</button>
++          <button class="btn outline small" data-details="${escapeHtml(s.id)}">📄 تفاصيل</button>
++          <button class="btn danger small" data-del="${escapeHtml(s.id)}">🗑 حذف نهائي</button>
+         </div>
+       </div>`).join('')}</div>` : `<div class="card"><div class="empty">${ARCHIVE.length ? 'مفيش نتايج مطابقة.' : 'الأرشيف فاضي. أي طالب بتأرشفه هيظهر هنا.'}</div></div>`}
+   `;
+@@ -3631,12 +3898,12 @@ function openExamExcelModal(group){
+       <div class="modal-body">
+         <div class="info-item"><div class="k">المجموعة</div><div class="v">${escapeHtml(group.name)}</div></div>
+         <div class="info-item"><div class="k">عدد الطلاب</div><div class="v">${members.length}</div></div>
+-        <label>اسم الامتحان
+-          <input id="examNameInput" class="field" value="امتحان ${new Date().toLocaleDateString('ar-EG')}" placeholder="مثال: امتحان الدرس الأول">
+-        </label>
+-        <label>الدرجة النهائية
+-          <input id="examMaxInput" class="field" type="number" min="1" step="1" value="40" placeholder="مثال: 40">
+-        </label>
++        <div class="field"><label>اسم الامتحان</label>
++          <input id="examNameInput" value="امتحان ${new Date().toLocaleDateString('ar-EG')}" placeholder="مثال: امتحان الدرس الأول">
++        </div>
++        <div class="field"><label>الدرجة النهائية</label>
++          <input id="examMaxInput" type="number" min="1" step="1" value="40" placeholder="مثال: 40">
++        </div>
+         <p class="scan-hint">هيتعمل ملف Excel فيه أسماء الطلاب جاهزة، ومع كل طالب خانة للدرجة والملاحظات. تقدر تفتحه وتسجل الدرجات مباشرة.</p>
+         <button class="btn gold" id="doExportExamExcel">⬇ تصدير Excel</button>
+       </div>
+@@ -3679,10 +3946,18 @@ function getGroupExams(group){
+   const members = DATA.filter(s=>s.groupId===group.id);
+   const map = new Map();
+   members.forEach(s=>{
++    const seenKeys = new Set();
+     (s.grades||[]).forEach(gr=>{
+-      const key = `${gr.name}|||${gr.date||''}|||${gr.max}`;
+-      if(!map.has(key)) map.set(key, { name: gr.name, date: gr.date||'', max: gr.max, count: 0 });
+-      map.get(key).count++;
++      const key = gradeKey(gr);
++      if(!map.has(key)) map.set(key, { key, name: gr.name, date: gr.date||'', max: gr.max, count: 0 });
++      if(!seenKeys.has(key)){ seenKeys.add(key); map.get(key).count++; }   // الطالب بيتعدّ مرة واحدة لكل امتحان
++    });
++  });
++  // امتحانات طلاب اتأرشفوا: تفضل ظاهرة في القايمة بدل ما تختفي
++  ARCHIVE.filter(s=>s.groupId===group.id).forEach(s=>{
++    (s.grades||[]).forEach(gr=>{
++      const key = gradeKey(gr);
++      if(!map.has(key)) map.set(key, { key, name: gr.name, date: gr.date||'', max: gr.max, count: 0 });
+     });
+   });
+   return Array.from(map.values()).sort((a,b)=> (b.date||'').localeCompare(a.date||''));
+@@ -3726,7 +4001,7 @@ function openExamResultsExportModal(group){
+ function exportExamResults(group, members, exam){
+   const safeGroup = group.name.replace(/[\\/:*?"<>|]/g,'_');
+   const safeExam = exam.name.replace(/[\\/:*?"<>|]/g,'_');
+-  const findGrade = s => (s.grades||[]).find(g => g.name===exam.name && (g.date||'')===exam.date && g.max===exam.max);
++  const findGrade = s => { const a = (s.grades||[]).filter(g => gradeKey(g)===exam.key); return a[a.length-1]; };   // آخر درجة مسجّلة (لو فيه تكرار قديم)
+   const cols = [{wch:6},{wch:30},{wch:16},{wch:16},{wch:22},{wch:28},{wch:14},{wch:16},{wch:12}];
+ 
+   // ملف 1: الحاصلين على الدرجة النهائية فقط (بيتنزّل بس لو فيه حد فعلاً جابها)
+@@ -3796,7 +4071,7 @@ function renderDropouts(){
+     <div class="card" style="display:flex; align-items:center; gap:12px; flex-wrap:wrap;">
+       <label style="font-size:13px; color:var(--ink-soft); display:flex; align-items:center; gap:8px;">
+         اعتبر الطالب منقطع لو غاب آخر
+-        <input type="number" id="dropoutThresholdInput" min="1" value="${dropoutThreshold}" style="width:60px; padding:6px 8px; border-radius:6px; border:1px solid var(--rule); background:#1f2330; color:#fff; text-align:center;">
++        <input type="number" id="dropoutThresholdInput" min="1" value="${dropoutThreshold}" style="width:60px; padding:6px 8px; border-radius:6px; border:1px solid var(--rule); background:var(--surface-2); color:#fff; text-align:center;">
+         حصص على التوالي
+       </label>
+       <button class="btn gold" id="applyThresholdBtn">تطبيق</button>
+@@ -3839,8 +4114,8 @@ function renderDropoutsList(){
+         <div class="meta">📞 ${escapeHtml(s.phone||'—')} &nbsp;|&nbsp; ولي الأمر: ${escapeHtml(s.parentPhone||'—')}</div>
+       </div>
+       <div style="display:flex; gap:8px; align-items:center;">
+-        <button class="btn outline small viewProfileBtn" data-id="${s.id}">👤 بروفايل</button>
+-        <button class="btn gold small archDropoutBtn" data-id="${s.id}">📦 أرشفة</button>
++        <button class="btn outline small viewProfileBtn" data-id="${escapeHtml(s.id)}">👤 بروفايل</button>
++        <button class="btn gold small archDropoutBtn" data-id="${escapeHtml(s.id)}">📦 أرشفة</button>
+       </div>
+     </div>`;
+   }).join('') + `</div>`;
+@@ -3924,15 +4199,33 @@ document.getElementById('settingsBtn').onclick = ()=>{
+     const text = await file.text();
+     try{
+       const parsed = JSON.parse(text);
+-      if(!confirm('الاستيراد هيستبدل البيانات الحالية بمحتوى الملف. متأكد؟')) return;
++      const list = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.students) ? parsed.students : null);
++      if(!list){ showToast('ملف غير صالح'); return; }
++      // فحص محتوى الملف
++      const problems = [], ids = new Set(), codes = new Map();
++      list.forEach((st,i)=>{
++        if(!st || typeof st!=='object'){ problems.push(`سجل رقم ${i+1} مش صالح`); return; }
++        if(!st.name) problems.push(`سجل رقم ${i+1} من غير اسم`);
++        if(st.id){ if(ids.has(st.id)) problems.push(`معرّف مكرر: ${st.id}`); ids.add(st.id); }
++        if(st.barcode){ if(codes.has(st.barcode)) problems.push(`باركود مكرر: ${st.barcode} (${codes.get(st.barcode)} و ${st.name||'؟'})`); else codes.set(st.barcode, st.name||'؟'); }
++      });
++      if(list.some(st=>!st || typeof st!=='object')){ showToast('الملف فيه سجلات تالفة — اتوقف الاستيراد'); return; }
++      if(problems.length && !confirm('الملف فيه مشاكل:\n' + problems.slice(0,6).join('\n') + (problems.length>6?`\n... و${problems.length-6} كمان`:'') + '\n\nتكمّل الاستيراد رغم كده؟')) return;
++      const fileIds = new Set(list.map(x=>x.id).filter(Boolean));
++      const willDelete = DATA.concat(ARCHIVE).filter(x=>!fileIds.has(x.id)).length;
++      const ans = prompt(`الاستيراد هيستبدل كل البيانات الحالية.\nالحالي: ${DATA.length+ARCHIVE.length} طالب — الملف: ${list.length} طالب.\n${willDelete ? '⚠ '+willDelete+' طالب موجودين دلوقتي ومش في الملف هيتحذفوا.\n' : ''}هننزّل نسخة من بياناتك الحالية الأول.\n\nاكتب كلمة: استبدال  للمتابعة`);
++      if(!ans || ans.trim() !== 'استبدال'){ showToast('اتلغى الاستيراد'); return; }
++      downloadBackup('قبل-الاستيراد', true);
++      const oldSeq = Number(SETTINGS.receiptSeq)||0;
+       if(Array.isArray(parsed)){
+         DATA = parsed; GROUPS = []; ACTIVE_SESSION = null; SESSIONS = [];
+-      }else if(parsed && Array.isArray(parsed.students)){
++      }else{
+         DATA = parsed.students; GROUPS = Array.isArray(parsed.groups) ? parsed.groups : []; ACTIVE_SESSION = parsed.activeSession || null;
+         SESSIONS = Array.isArray(parsed.sessions) ? parsed.sessions.map(normalizeSessionRecord).filter(Boolean) : [];
+         if(parsed.settings && typeof parsed.settings==='object') SETTINGS = Object.assign({...DEFAULT_SETTINGS}, parsed.settings);
+-      }else{ showToast('ملف غير صالح'); return; }
+-      DATA.forEach(s=>{ if(!s.id) s.id = uid('s'); });
++      }
++      SETTINGS.receiptSeq = Math.max(oldSeq, Number(SETTINGS.receiptSeq)||0);   // مايرجعش ترقيم الإيصالات لورا
++      DATA.forEach(st=>{ if(!st.id || /[\/\s]/.test(String(st.id))) st.id = uid('s'); });
+       partitionArchive(); updateArchiveTab();
+       await saveData();
+       showToast('تم استيراد البيانات');
+@@ -3941,7 +4234,8 @@ document.getElementById('settingsBtn').onclick = ()=>{
+     }catch(err){ showToast('تعذّرت قراءة الملف'); }
+   };
+   ov.querySelector('#resetBtn').onclick = async ()=>{
+-    if(confirm('هل أنت متأكد من حذف كل البيانات (الطلاب والمجموعات)؟ لا يمكن التراجع.')){
++    const delAns = prompt('هتحذف كل البيانات (الطلاب والمجموعات) ومفيش تراجع.\nهننزّل نسخة احتياطية الأول.\n\nاكتب كلمة: حذف  للمتابعة');
++    if(delAns && delAns.trim()==='حذف'){
+       downloadBackup('قبل-الحذف', true);
+       DATA = []; ARCHIVE = []; GROUPS = []; ACTIVE_SESSION = null; SESSIONS = [];
+       updateArchiveTab();
+@@ -4209,17 +4503,26 @@ document.addEventListener('keydown', function(e){
+ }, true);
+ 
+ /* ============ Auth ============ */
++// #2: التسجيل مقفول افتراضيًا (أي حد يعرف الرابط كان يقدر يعمل حساب). افتحه مؤقتًا لو محتاج تضيف حساب، وقفله تاني.
++// الحماية الحقيقية: قواعد Firestore (firestore.rules) + تعطيل Sign-up من Firebase Console → Authentication → Settings.
++const ALLOW_SIGNUP = false;
++(function(){
++  const sb = document.getElementById('signupBtn'), ft = document.querySelector('.auth-foot');
++  if(!ALLOW_SIGNUP){ if(sb) sb.style.display = 'none'; if(ft) ft.textContent = 'الدخول لأصحاب الحسابات المسجّلة فقط.'; }
++})();
+ function authErr(msg){ document.getElementById('authError').textContent = msg; }
+-document.getElementById('loginBtn').onclick = async ()=>{
++document.getElementById('authForm').addEventListener('submit', async (ev)=>{
++  ev.preventDefault();
+   authErr('');
+   const email = document.getElementById('authEmail').value.trim();
+   const pass = document.getElementById('authPass').value;
+   if(!email || !pass){ authErr('اكتب الإيميل وكلمة المرور'); return; }
+   try{ await auth.signInWithEmailAndPassword(email, pass); }
+   catch(e){ authErr(translateAuthErr(e)); }
+-};
++});
+ document.getElementById('signupBtn').onclick = async ()=>{
+   authErr('');
++  if(!ALLOW_SIGNUP){ authErr('إنشاء الحسابات الجديدة مقفول'); return; }
+   const email = document.getElementById('authEmail').value.trim();
+   const pass = document.getElementById('authPass').value;
+   if(!email || !pass){ authErr('اكتب الإيميل وكلمة المرور'); return; }
+diff --git a/index.html b/index.html
+index 4383f5c..480c514 100644
+--- a/index.html
++++ b/index.html
+@@ -31,14 +31,16 @@
+     <div class="auth-badge">&lt;/&gt;</div>
+     <h2>تسجيل الدخول</h2>
+     <p class="auth-sub">Eng. Osama Waled — دخول لحسابك الخاص</p>
+-    <div class="field" style="text-align:right;"><label>البريد الإلكتروني</label><input type="email" id="authEmail"></div>
+-    <div class="field" style="text-align:right;"><label>كلمة المرور</label><input type="password" id="authPass"></div>
+-    <p id="authError"></p>
+-    <div style="text-align:center; margin-bottom:10px;"><button class="btn outline small" id="forgotBtn" type="button">🔑 نسيت كلمة المرور؟</button></div>
+-    <div class="modal-actions" style="justify-content:center;">
+-      <button class="btn outline" id="signupBtn">إنشاء حساب جديد</button>
+-      <button class="btn gold" id="loginBtn">دخول</button>
+-    </div>
++    <form id="authForm" autocomplete="on" novalidate>
++      <div class="field" style="text-align:right;"><label for="authEmail">البريد الإلكتروني</label><input type="email" id="authEmail" name="email" autocomplete="username" inputmode="email"></div>
++      <div class="field" style="text-align:right;"><label for="authPass">كلمة المرور</label><input type="password" id="authPass" name="password" autocomplete="current-password"></div>
++      <p id="authError"></p>
++      <div style="text-align:center; margin-bottom:10px;"><button class="btn outline small" id="forgotBtn" type="button">🔑 نسيت كلمة المرور؟</button></div>
++      <div class="modal-actions" style="justify-content:center;">
++        <button class="btn outline" id="signupBtn" type="button">إنشاء حساب جديد</button>
++        <button class="btn gold" id="loginBtn" type="submit">دخول</button>
++      </div>
++    </form>
+     <p class="auth-foot">أول مرة تفتح البرنامج؟ اكتب إيميل وباسورد واضغط "إنشاء حساب جديد" — بعد كده استخدم نفس البيانات من أي جهاز.</p>
+   </div>
+ </div>
+diff --git a/manifest.webmanifest b/manifest.webmanifest
+index 701aeb5..2d93510 100644
+--- a/manifest.webmanifest
++++ b/manifest.webmanifest
+@@ -9,7 +9,23 @@
+   "background_color": "#0f141f",
+   "theme_color": "#0f141f",
+   "icons": [
+-    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any maskable" },
+-    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any maskable" }
++    {
++      "src": "icon-192.png",
++      "sizes": "192x192",
++      "type": "image/png",
++      "purpose": "any"
++    },
++    {
++      "src": "icon-512.png",
++      "sizes": "512x512",
++      "type": "image/png",
++      "purpose": "any"
++    },
++    {
++      "src": "icon-maskable-512.png",
++      "sizes": "512x512",
++      "type": "image/png",
++      "purpose": "maskable"
++    }
+   ]
+-}
++}
+\ No newline at end of file
+diff --git a/style.css b/style.css
+index 81c1dde..ed84688 100644
+--- a/style.css
++++ b/style.css
+@@ -84,6 +84,7 @@ body{
+   font-family:'Cairo','Tajawal',sans-serif;
+   color: var(--ink);
+   min-height:100vh;
++  min-height:100dvh;
+   padding-bottom:72px;
+   -webkit-font-smoothing:antialiased;
+   transition: background-color .25s var(--ease), color .25s var(--ease);
+diff --git a/sw.js b/sw.js
+index c003bb9..567d365 100644
+--- a/sw.js
++++ b/sw.js
+@@ -1,7 +1,8 @@
+-/* Service worker: يخلّي البرنامج يفتح بدون نت. ملفات البرنامج نفسها network-first (التحديثات بتوصل دايمًا)،
++/* Service worker: يخلّي البرنامج يفتح بدون نت. ملفات البرنامج نفسها network-first بمهلة (لو الشبكة بطيئة بنفتح من الكاش)،
+    ومكتبات CDN والخطوط cache-first. طلبات Firebase/الداتا مبتتعدّاش من هنا (Firestore بيتولاها بتخزينه المحلي). */
+-const VER = 'dorosi-shell-v2';
+-const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png'];
++const VER = 'dorosi-shell-v3';
++const NET_TIMEOUT = 3500;
++const SHELL = ['./', 'index.html', 'style.css', 'app.js', 'manifest.webmanifest', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'payment-rejected.mp3'];
+ const CDN = ['www.gstatic.com', 'cdn.jsdelivr.net', 'fonts.googleapis.com', 'fonts.gstatic.com'];
+ 
+ self.addEventListener('install', e=>{
+@@ -10,17 +11,33 @@ self.addEventListener('install', e=>{
+ self.addEventListener('activate', e=>{
+   e.waitUntil(caches.keys().then(ks=>Promise.all(ks.filter(k=>k!==VER).map(k=>caches.delete(k)))).then(()=>self.clients.claim()));
+ });
++
++function cachedFallback(req){
++  return caches.match(req, {ignoreSearch:true}).then(r=> r || (req.mode==='navigate' ? caches.match('index.html') : undefined));
++}
++// شبكة أولًا، لكن لو اتأخرت أكتر من NET_TIMEOUT نرجع للكاش فورًا (من غير ما نلغي الطلب فيتحدّث الكاش)
++function networkFirst(req){
++  return new Promise(resolve=>{
++    let settled = false;
++    const done = r=>{ if(!settled){ settled = true; resolve(r); } };
++    const timer = setTimeout(()=>{ cachedFallback(req).then(r=>{ if(r) done(r); }); }, NET_TIMEOUT);
++    fetch(req).then(res=>{
++      clearTimeout(timer);
++      if(res && res.ok){ const copy = res.clone(); caches.open(VER).then(c=>c.put(req, copy)); }
++      done(res);
++    }).catch(()=>{
++      clearTimeout(timer);
++      cachedFallback(req).then(r=> done(r || Response.error()));
++    });
++  });
++}
++
+ self.addEventListener('fetch', e=>{
+   const req = e.request;
+   if(req.method !== 'GET') return;
+   const url = new URL(req.url);
+   if(url.origin === location.origin){
+-    e.respondWith(
+-      fetch(req).then(res=>{
+-        if(res && res.ok){ const copy = res.clone(); caches.open(VER).then(c=>c.put(req, copy)); }
+-        return res;
+-      }).catch(()=> caches.match(req, {ignoreSearch:true}).then(r=> r || (req.mode==='navigate' ? caches.match('index.html') : undefined)))
+-    );
++    e.respondWith(networkFirst(req));
+   }else if(CDN.includes(url.hostname)){
+     e.respondWith(
+       caches.match(req).then(hit=> hit || fetch(req).then(res=>{

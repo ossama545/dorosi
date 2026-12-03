@@ -84,6 +84,7 @@ body{
   font-family:'Cairo','Tajawal',sans-serif;
   color: var(--ink);
   min-height:100vh;
+  min-height:100dvh;
   padding-bottom:72px;
   -webkit-font-smoothing:antialiased;
   transition: background-color .25s var(--ease), color .25s var(--ease);
