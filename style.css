@@ -156,13 +156,15 @@ header.top h1 .cmt{ color:var(--ink-faint); font-weight:400; font-family:'JetBra
 header.top .sub{ margin:2px 0 0; font-size:12px; color:var(--green); font-family:'JetBrains Mono',monospace; }
 header.top .head-actions{ display:flex; align-items:center; gap:8px; flex:none; }
 
-#themeToggleBtn{
+#themeToggleBtn, #soundToggleBtn{
   width:40px; height:40px; padding:0; border-radius:10px; font-size:16px;
   background:var(--surface-3); border:1px solid var(--border); color:var(--ink);
   display:flex; align-items:center; justify-content:center; cursor:pointer;
   transition:.15s var(--ease);
 }
-#themeToggleBtn:hover{ border-color:var(--cyan); color:var(--cyan); transform:translateY(-1px); }
+#themeToggleBtn:hover, #soundToggleBtn:hover{ border-color:var(--cyan); color:var(--cyan); transform:translateY(-1px); }
+
+#soundToggleBtn.sound-off{ border-color:var(--red); color:var(--red); opacity:.85; }
 
 .term-bar{
   display:flex; align-items:center; gap:10px; padding:8px 20px;

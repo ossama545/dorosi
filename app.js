@@ -1296,7 +1296,33 @@ function renderGroupStats(){
    الصوت بيتولد محليًا بـ Web Audio API من غير ملفات خارجية.
    أول ضغطة Enter من قارئ الباركود بتسمح للمتصفح بتشغيل الصوت. */
 let scanAudioContext = null;
+/* ---- تحكّم يدوي في صوت "الشهر مش مدفوع": زرار في الهيدر، محفوظ على الجهاز نفسه ---- */
+function unpaidSoundEnabled(){
+  try{ return localStorage.getItem('dorosi-unpaid-sound') !== 'off'; }catch(e){ return true; }
+}
+function setUnpaidSound(on){
+  try{ localStorage.setItem('dorosi-unpaid-sound', on ? 'on' : 'off'); }catch(e){}
+  refreshSoundBtn();
+}
+function refreshSoundBtn(){
+  const b = document.getElementById('soundToggleBtn'); if(!b) return;
+  const on = unpaidSoundEnabled();
+  b.textContent = on ? '🔔' : '🔕';
+  b.title = on ? 'صوت تنبيه عدم الدفع شغّال — اضغط لإيقافه' : 'صوت تنبيه عدم الدفع متوقف — اضغط لتشغيله';
+  b.classList.toggle('sound-off', !on);
+}
+document.addEventListener('DOMContentLoaded', refreshSoundBtn);
+(function(){
+  const b = document.getElementById('soundToggleBtn');
+  if(b) b.onclick = ()=>{
+    const on = !unpaidSoundEnabled();
+    setUnpaidSound(on);
+    showToast(on ? '🔔 صوت تنبيه عدم الدفع اتفعّل' : '🔕 صوت تنبيه عدم الدفع اتوقّف (التنبيه المرئي لسه شغال)');
+  };
+  refreshSoundBtn();
+})();
 function playScanTone(type){
+  if(type === 'unpaid' && !unpaidSoundEnabled()) return;   // المدرّس قفل الصوت
   try{
     // صوت رفض مخصص من ملف MP3 الذي اختاره المستخدم.
     if(type === 'unpaid'){
