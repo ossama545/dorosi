@@ -1296,29 +1296,74 @@ function renderGroupStats(){
    الصوت بيتولد محليًا بـ Web Audio API من غير ملفات خارجية.
    أول ضغطة Enter من قارئ الباركود بتسمح للمتصفح بتشغيل الصوت. */
 let scanAudioContext = null;
-/* ---- تحكّم يدوي في صوت "الشهر مش مدفوع": زرار في الهيدر، محفوظ على الجهاز نفسه ---- */
-function unpaidSoundEnabled(){
-  try{ return localStorage.getItem('dorosi-unpaid-sound') !== 'off'; }catch(e){ return true; }
+/* ---- تحكّم في صوت "الشهر مش مدفوع" (محفوظ على الجهاز نفسه) ----
+   الأوضاع:
+   auto    = تلقائي بحسب التحصيل المتأخر: قبل يوم التحصيل (افتراضي 28) بيبص على الشهر اللي فات، ومن يوم التحصيل بيبص على الشهر الحالي.
+   current = دايمًا الشهر الحالي (السلوك القديم).
+   off     = الصوت متوقف (التنبيه المرئي شغّال). */
+function lsGet(k, d){ try{ const v = localStorage.getItem(k); return v==null ? d : v; }catch(e){ return d; } }
+function lsSet(k, v){ try{ localStorage.setItem(k, v); }catch(e){} }
+function unpaidSoundMode(){
+  const m = lsGet('dorosi-unpaid-mode', null);
+  if(m==='auto' || m==='current' || m==='off') return m;
+  return lsGet('dorosi-unpaid-sound','on')==='off' ? 'off' : 'auto';   // ترقية من الإعداد القديم
 }
-function setUnpaidSound(on){
-  try{ localStorage.setItem('dorosi-unpaid-sound', on ? 'on' : 'off'); }catch(e){}
-  refreshSoundBtn();
+function collectDay(){ const n = parseInt(lsGet('dorosi-collect-day','28'),10); return (n>=1 && n<=31) ? n : 28; }
+function unpaidSoundEnabled(){ return unpaidSoundMode() !== 'off'; }
+function prevYmKey(){ const d = new Date(); d.setDate(1); d.setMonth(d.getMonth()-1); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`; }
+// الشهر اللي الصوت بيفحص دفعه دلوقتي
+function soundTargetYm(){
+  const mode = unpaidSoundMode();
+  if(mode==='current') return ymKey();
+  return new Date().getDate() >= collectDay() ? ymKey() : prevYmKey();
 }
+function ymLabelAr(ym){ const [y,m] = ym.split('-'); return new Date(Number(y), Number(m)-1, 1).toLocaleDateString('ar-EG',{month:'long', year:'numeric'}); }
 function refreshSoundBtn(){
   const b = document.getElementById('soundToggleBtn'); if(!b) return;
-  const on = unpaidSoundEnabled();
-  b.textContent = on ? '🔔' : '🔕';
-  b.title = on ? 'صوت تنبيه عدم الدفع شغّال — اضغط لإيقافه' : 'صوت تنبيه عدم الدفع متوقف — اضغط لتشغيله';
-  b.classList.toggle('sound-off', !on);
+  const mode = unpaidSoundMode();
+  b.textContent = mode==='off' ? '🔕' : '🔔';
+  b.title = mode==='off' ? 'صوت تنبيه عدم الدفع متوقف — اضغط للإعدادات' : `صوت تنبيه عدم الدفع شغّال (بيفحص دفع ${ymLabelAr(soundTargetYm())}) — اضغط للإعدادات`;
+  b.classList.toggle('sound-off', mode==='off');
+}
+function openSoundSettings(){
+  const mode = unpaidSoundMode();
+  const ov = document.createElement('div'); ov.className = 'overlay';
+  const opt = (v, t, d)=>`<label style="display:flex;gap:8px;align-items:flex-start;background:var(--surface-2);border:1px solid var(--rule);padding:10px;border-radius:8px;cursor:pointer;"><input type="radio" name="sndMode" value="${v}" ${mode===v?'checked':''}><span><b>${t}</b><br><span style="font-size:12px;color:var(--ink-soft);">${d}</span></span></label>`;
+  ov.innerHTML = `
+    <div class="modal">
+      <div class="modal-head"><h3>🔔 صوت تنبيه عدم الدفع</h3><button class="close" id="sndClose">×</button></div>
+      <div class="modal-body">
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          ${opt('auto','تلقائي (للتحصيل المتأخر)','قبل يوم التحصيل بيفحص الشهر اللي فات، ومن يوم التحصيل بيفحص الشهر الحالي.')}
+          ${opt('current','دايمًا الشهر الحالي','يعمل صوت لأي طالب شهره الحالي مش مدفوع.')}
+          ${opt('off','متوقف','مفيش صوت (الكارت الأحمر لسه بيظهر).')}
+        </div>
+        <div class="field" style="margin-top:12px;"><label>يوم بداية تحصيل الشهر الحالي (1–31)</label>
+          <input type="number" id="sndDay" min="1" max="31" value="${collectDay()}"></div>
+        <p class="meta" id="sndNow" style="margin:6px 0 0;"></p>
+        <div class="modal-actions"><button class="btn outline" id="sndCancel">إلغاء</button><button class="btn gold" id="sndSave">حفظ</button></div>
+      </div>
+    </div>`;
+  document.body.appendChild(ov);
+  ov.addEventListener('click', e=>{ if(e.target===ov) ov.remove(); });
+  ov.querySelector('#sndClose').onclick = ov.querySelector('#sndCancel').onclick = ()=> ov.remove();
+  const upd = ()=>{
+    const m = ov.querySelector('input[name=sndMode]:checked').value;
+    const d = Math.min(31, Math.max(1, parseInt(ov.querySelector('#sndDay').value,10)||28));
+    const t = m==='current' ? ymKey() : (new Date().getDate() >= d ? ymKey() : prevYmKey());
+    ov.querySelector('#sndNow').textContent = m==='off' ? 'الصوت متوقف.' : `النهارده الصوت هيفحص دفع: ${ymLabelAr(t)}`;
+  };
+  ov.addEventListener('input', upd); upd();
+  ov.querySelector('#sndSave').onclick = ()=>{
+    lsSet('dorosi-unpaid-mode', ov.querySelector('input[name=sndMode]:checked').value);
+    lsSet('dorosi-collect-day', String(Math.min(31, Math.max(1, parseInt(ov.querySelector('#sndDay').value,10)||28))));
+    refreshSoundBtn(); ov.remove(); showToast('اتحفظت إعدادات الصوت');
+  };
 }
 document.addEventListener('DOMContentLoaded', refreshSoundBtn);
 (function(){
   const b = document.getElementById('soundToggleBtn');
-  if(b) b.onclick = ()=>{
-    const on = !unpaidSoundEnabled();
-    setUnpaidSound(on);
-    showToast(on ? '🔔 صوت تنبيه عدم الدفع اتفعّل' : '🔕 صوت تنبيه عدم الدفع اتوقّف (التنبيه المرئي لسه شغال)');
-  };
+  if(b) b.onclick = openSoundSettings;
   refreshSoundBtn();
 })();
 function playScanTone(type){
@@ -1423,9 +1468,10 @@ function handleGroupScan(code){
     document.getElementById('viewAnywayBtn').onclick=()=>openProfile(s.id); return;
   }
   const alreadyPresent=(s.attendance||{})[todayKey()] === 'present';
-  const scanYm = ymKey();
+  const scanYm = soundTargetYm();   // بالدفع المتأخر: الشهر اللي بيتحصّل دلوقتي (مش بالضرورة الشهر الحالي)
+  const joinedAfter = String(s.createdAt||'').slice(0,7) > scanYm;   // اتسجّل بعد الشهر ده فمفيش عليه مستحقات فيه
   const scanPayment = payInfo(s, scanYm); // يحسب الدفعات الجزئية والإعفاء والسجلات القديمة بدقة
-  playScanTone(scanPayment.settled ? 'paid' : 'unpaid');
+  playScanTone((joinedAfter || scanPayment.settled) ? 'paid' : 'unpaid');
   setActiveStudent(s);   // الطالب النشط = آخر طالب اتعرّف عليه بمسح RFID ناجح (بيتربط بيه الدفع السريع)
   markPresentToday(s);
   if(IN_SESSION_UI && ACTIVE_SESSION && !sessionScanOrder.includes(s.id)) sessionScanOrder.unshift(s.id);
