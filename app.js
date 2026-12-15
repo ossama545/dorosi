@@ -1366,18 +1366,18 @@ document.addEventListener('DOMContentLoaded', refreshSoundBtn);
   if(b) b.onclick = openSoundSettings;
   refreshSoundBtn();
 })();
-function playScanTone(type){
+function playScanTone(type, forceSynth){
   if(type === 'unpaid' && !unpaidSoundEnabled()) return;   // المدرّس قفل الصوت
   try{
     // صوت رفض مخصص من ملف MP3 الذي اختاره المستخدم.
-    if(type === 'unpaid'){
+    if(type === 'unpaid' && !forceSynth){
       const audio = window.__scanRejectAudio || (window.__scanRejectAudio = new Audio('payment-rejected.mp3'));
       audio.pause();
       audio.currentTime = 0;
       audio.volume = 1;
       const playback = audio.play();
       if(playback && typeof playback.catch === 'function'){
-        playback.catch(err => console.warn('رفض تشغيل صوت التنبيه:', err));
+        playback.catch(err => { console.warn('رفض تشغيل صوت التنبيه:', err); playScanTone('unpaid', true); });   // لو الملف فشل نشغّل نغمة الرفض بدل الصمت أو نغمة "مدفوع"
       }
       return;
     }
@@ -1469,9 +1469,8 @@ function handleGroupScan(code){
   }
   const alreadyPresent=(s.attendance||{})[todayKey()] === 'present';
   const scanYm = soundTargetYm();   // بالدفع المتأخر: الشهر اللي بيتحصّل دلوقتي (مش بالضرورة الشهر الحالي)
-  const joinedAfter = String(s.createdAt||'').slice(0,7) > scanYm;   // اتسجّل بعد الشهر ده فمفيش عليه مستحقات فيه
   const scanPayment = payInfo(s, scanYm); // يحسب الدفعات الجزئية والإعفاء والسجلات القديمة بدقة
-  playScanTone((joinedAfter || scanPayment.settled) ? 'paid' : 'unpaid');
+  playScanTone(scanPayment.settled ? 'paid' : 'unpaid');   // نفس منطق الكارت الأحمر: غير مدفوع = صوت الملف
   setActiveStudent(s);   // الطالب النشط = آخر طالب اتعرّف عليه بمسح RFID ناجح (بيتربط بيه الدفع السريع)
   markPresentToday(s);
   if(IN_SESSION_UI && ACTIVE_SESSION && !sessionScanOrder.includes(s.id)) sessionScanOrder.unshift(s.id);
