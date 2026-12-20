@@ -137,11 +137,16 @@ async function loadData(){
     partitionArchive();
 
     const raw = d.activeSession;
+    let staleSingleDay = null;
     if(raw && Array.isArray(raw.groupIds) && raw.groupIds.length){
       if(raw.date === todayKey()){
         // حصة مفتوحة من نفس اليوم: تكمل عادي زي ما هي (بيانات الحضور المسجلة فيها محفوظة كما هي)
         ACTIVE_SESSION = normalizeSessionRecord(raw);
         ACTIVE_SESSION.date = todayKey();
+      }else if(isSingleDaySession(raw)){
+        // حصة يوم واحد (كل مجموعاتها يومها نفس اليوم) واتنست مفتوحة: بتتقفل لوحدها بعد 12 بالليل
+        staleSingleDay = { ...normalizeSessionRecord(raw), date: raw.date };
+        ACTIVE_SESSION = null;
       }else{
         // حصة اتفتحت يوم سابق ومتقفلتش — لا نحذفها ولا نصفّرها أبدًا، ننقلها لقائمة "الحصص القابلة للاستكمال"
         const rec = normalizeSessionRecord(raw);
@@ -158,6 +163,7 @@ async function loadData(){
     DATA.concat(ARCHIVE).forEach(s=> setSaved(s.id, s));
     SAVED.meta = {}; META_KEYS.forEach(k=> SAVED.meta[k] = canon(baseMeta[k]));
     LOAD_OK = true;
+    if(staleSingleDay){ autoCloseSingleDaySession(staleSingleDay); saveData(); }
   }catch(e){
     console.error(e);
     DATA = []; ARCHIVE = []; GROUPS = []; SESSIONS = []; LOAD_OK = false;
@@ -500,11 +506,57 @@ function sessionWindowStart(){
   const d = new Date(); d.setDate(d.getDate()-SESSION_MAX_DAYS);
   return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
 }
+/* ---- قفل تلقائي لحصة اليوم الواحد بعد 12 بالليل ----
+   حصة "يوم واحد" = كل مجموعاتها موعدها يوم الحصة نفسه، ومااتفتحتش في أكتر من يوم (مش استكمال).
+   لو اتنست مفتوحة: بتتقفل لوحدها بعد منتصف الليل ويتسجّل غياب بتاريخ يومها للي ماحضرش.
+   لو محدش اتسجّل حاضر خالص، غالبًا اتفتحت بالغلط: بتتقفل من غير ما يتسجّل غياب لحد. */
+function isSingleDaySession(sess){
+  if(!sess || !sess.date || !Array.isArray(sess.groupIds) || !sess.groupIds.length) return false;
+  if(sess.date >= todayKey()) return false;                       // لسه في نفس اليوم
+  const days = new Set([...(sess.days||[]), sess.date]);
+  if(days.size !== 1) return false;                                // حصة استكمال (أكتر من يوم)
+  const gs = sess.groupIds.map(getGroup).filter(Boolean);
+  return gs.length > 0 && gs.every(g=> isGroupScheduledOnDate(g, sess.date));
+}
+function autoCloseSingleDaySession(sess){
+  const date = sess.date;
+  const members = DATA.filter(s=> sess.groupIds.includes(s.groupId));
+  const isPresent = s=> (s.attendance||{})[date]==='present';
+  const anyPresent = members.some(isPresent);
+  // الطالب اللي اتسجّل في السيستم بعد يوم الحصة مايتسجّلش له غياب فيها
+  const notPresent = members.filter(s=> !isPresent(s) && !(s.attendance||{})[date] && !(dateKeyFromIso(s.createdAt) > date));
+  if(anyPresent) notPresent.forEach(s=>{ s.attendance = s.attendance || {}; s.attendance[date] = 'absent'; });
+  SESSIONS = SESSIONS.filter(x=> x.id !== sess.id);
+  showToast(anyPresent
+    ? `🔒 حصة ${prettyDate(date)} اتقفلت تلقائيًا — اتسجّل غياب ${notPresent.length} طالب بتاريخها`
+    : `🔒 حصة ${prettyDate(date)} اتقفلت تلقائيًا من غير تسجيل غياب (محدش حضر فيها)`);
+  return { date, anyPresent, count: anyPresent ? notPresent.length : 0 };
+}
+// لو البرنامج فاضل مفتوح بعد 12 بالليل: نقفل حصة اليوم الواحد وقتها (بنفحص كل دقيقة ولما الشاشة ترجع)
+function closeStaleSingleDayNow(){
+  if(!LOAD_OK || !ACTIVE_SESSION || !isSingleDaySession(ACTIVE_SESSION)) return false;
+  autoCloseSingleDaySession(ACTIVE_SESSION);
+  ACTIVE_SESSION = null; sessionScanOrder = [];
+  saveData();
+  return true;
+}
+function checkMidnightAutoClose(){
+  if(!LOAD_OK || !ACTIVE_SESSION || document.querySelector('.overlay')) return;
+  const wasInSession = IN_SESSION_UI;
+  if(!closeStaleSingleDayNow()) return;
+  if(wasInSession){ NAV_STACK = []; showView('groups'); renderGroupsList(); }
+  else if(document.getElementById('groupsView').style.display !== 'none') renderGroupsList();
+}
+setInterval(checkMidnightAutoClose, 60000);
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible') checkMidnightAutoClose(); });
+
 /* ---- #6: لو الجهاز فضل مفتوح بعد منتصف الليل، التاريخ بيتحدّث وأيام الحصة القديمة بتتحفظ ---- */
+// بترجّع true لو الحصة اتقفلت تلقائيًا (حصة يوم واحد عدّى عليها 12 بالليل)
 function ensureSessionDate(){
-  if(!ACTIVE_SESSION) return;
+  if(!ACTIVE_SESSION) return false;
   const t = todayKey();
   if(ACTIVE_SESSION.date && ACTIVE_SESSION.date !== t){
+    if(isSingleDaySession(ACTIVE_SESSION)) return closeStaleSingleDayNow();   // اتقفلت تلقائيًا بدل ما تترحّل لليوم الجديد
     ACTIVE_SESSION.days = Array.from(new Set([...(ACTIVE_SESSION.days||[]), ACTIVE_SESSION.date]));
     ACTIVE_SESSION.date = t;
     showToast('📅 التاريخ اتغيّر — الحصة اتحسبت على يوم جديد');
@@ -926,7 +978,7 @@ function openNewSessionModal(){
     if(!gs.length) msg = '';
     else if(!due.length && !noSched.length) msg = `لا توجد مجموعة موعدها النهارده — الحصة هتفضل قيد الاستكمال ومش هيتسجّل غياب لحد.`;
     else if(later.length) msg = `النهارده: ${nm(due.concat(noSched))}. مش النهارده: ${nm(later.map(g=>({name:g.name+' ('+(g.days||[]).join('-')+')'})))}. الحصة هتفضل قيد الاستكمال لحد يوم الباقي، ومش هيتسجّل غياب لطلابهم قبل كده.`;
-    else msg = `كل المجموعات موعدها النهارده — الحصة هتتقفل بالكامل عند الإغلاق.`;
+    else msg = `كل المجموعات موعدها النهارده — الحصة هتتقفل بالكامل عند الإغلاق، ولو نسيت تقفلها هتتقفل لوحدها بعد 12 بالليل.`;
     if(noSched.length) msg += `\n⚠ ${nm(noSched)}: مفيش جدول أيام، فهتتحسم (غياب) عند أول إغلاق مهما كان اليوم.`;
     ov.querySelector('#sessBanner').textContent = msg;
   };
@@ -997,8 +1049,7 @@ function markGroupResolvedEverywhere(gid){
   }).filter(r=> !r.groupIds.every(g=>(r.resolvedGroupIds||[]).includes(g)));
 }
 function renderSessionView(){
-  if(!ACTIVE_SESSION){showView('groups');renderGroupsList();return;}
-  ensureSessionDate();
+  if(!ACTIVE_SESSION || ensureSessionDate()){showView('groups');renderGroupsList();return;}
   currentGroupId=null; showView('group'); IN_SESSION_UI=true;
   const names=ACTIVE_SESSION.groupIds.map(id=>getGroup(id)?.name).filter(Boolean);
   const today=todayKey();
@@ -1173,7 +1224,7 @@ function renderSessionPendingList(){
 }
 
 async function closeActiveSession(){
-  ensureSessionDate();
+  if(ensureSessionDate()){ NAV_STACK = []; showView('groups'); renderGroupsList(); return; }
   const today = todayKey();
   const members = DATA.filter(s => ACTIVE_SESSION.groupIds.includes(s.groupId));
   const resolvedSoFar = ACTIVE_SESSION.resolvedGroupIds || [];
@@ -1671,7 +1722,7 @@ function keepBarcodeFocus(){
 
 function handleGroupScan(code){
   setActiveStudent(null);   // #9: أي مسح جديد يلغي الطالب النشط القديم، فمسح فاشل مايسيبش الدفع السريع على طالب سابق
-  ensureSessionDate();
+  if(ensureSessionDate() && IN_SESSION_UI){ NAV_STACK = []; showView('groups'); renderGroupsList(); return; }
   const box=document.getElementById('scanResult'); const s=DATA.find(x=>x.barcode===code);
   if(!s){
     const ar = ARCHIVE.find(x=>x.barcode===code);
