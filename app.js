@@ -978,7 +978,7 @@ function renderSessionView(){
     <div class="student-list" id="sessionPendingList"></div>`;
   document.getElementById('backToGroups').onclick=goBack;
   document.getElementById('addStudentBtn').onclick=()=>openStudentModal(null,'',ACTIVE_SESSION.groupIds[0]);
-  const scan=document.getElementById('scanInput'); scan.focus(); scan.addEventListener('keydown',e=>{if(e.key==='Enter'){e.preventDefault();const code=scan.value.trim();scan.value='';if(code){handleGroupScan(code);keepBarcodeFocus();}}});
+  const scan=document.getElementById('scanInput'); scan.focus(); scan.addEventListener('keydown',e=>{if(isEnterKey(e)){e.preventDefault();const code=scan.value.trim();scan.value='';if(code){handleGroupScan(code);keepBarcodeFocus();}}});
   document.getElementById('closeSessionBtn').onclick=closeActiveSession;
   initManualAttendance();
   renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList();
@@ -1265,7 +1265,7 @@ function renderGroupView(){
   const scanInput = document.getElementById('scanInput');
   scanInput.focus();
   scanInput.addEventListener('keydown', (e)=>{
-    if(e.key==='Enter'){
+    if(isEnterKey(e)){
       e.preventDefault();
       const code = scanInput.value.trim();
       scanInput.value='';
@@ -1293,9 +1293,87 @@ function renderGroupStats(){
 }
 
 /* ============ Barcode payment audio feedback ============
-   الصوت بيتولد محليًا بـ Web Audio API من غير ملفات خارجية.
-   أول ضغطة Enter من قارئ الباركود بتسمح للمتصفح بتشغيل الصوت. */
+   صوت "مش دافع" بيتحمّل أول ما البرنامج يفتح ويتفكّ في الذاكرة (Web Audio)، فبيطلع فورًا ومن غير نت.
+   لو الطريقة دي مش متاحة بنرجع لعنصر <audio> متحمّل مسبقًا، وآخر حل نغمة متولّدة.
+   المتصفحات بتقفل الصوت لحد أول لمسة/ضغطة، فبنفتحه مع أي تفاعل وبنرجّعه لما الجهاز يصحى أو البرنامج يرجع. */
 let scanAudioContext = null;
+const REJECT_SOUND_URL = 'payment-rejected.mp3';
+let rejectBuffer = null, rejectBufferLoading = null, rejectAudioEl = null, rejectSource = null, rejectElUnlocked = false;
+const IS_IOS = /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform==='MacIntel' && navigator.maxTouchPoints>1);
+// iOS 17+: نخلّي الصوت يتعامل كميديا فيطلع حتى والموبايل على الصامت
+function setPlaybackAudioSession(){ try{ if(navigator.audioSession && navigator.audioSession.type!=='playback') navigator.audioSession.type = 'playback'; }catch(e){} }
+// الآيفون القديم (من غير audioSession) بيكتم Web Audio على الصامت، فهناك نفضّل عنصر <audio>
+const PREFER_MEDIA_EL = IS_IOS && !navigator.audioSession;
+function getAudioCtx(){
+  if(scanAudioContext) return scanAudioContext;
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if(!AudioCtx) return null;
+  try{ setPlaybackAudioSession(); scanAudioContext = new AudioCtx(); }catch(e){ scanAudioContext = null; }
+  return scanAudioContext;
+}
+function resumeAudioCtx(){
+  const ctx = scanAudioContext;
+  if(ctx && ctx.state !== 'running'){ try{ const p = ctx.resume(); if(p && p.catch) p.catch(()=>{}); }catch(e){} }
+}
+function getRejectAudioEl(){
+  if(!rejectAudioEl){
+    rejectAudioEl = new Audio(REJECT_SOUND_URL);
+    rejectAudioEl.preload = 'auto';
+    try{ rejectAudioEl.load(); }catch(e){}
+  }
+  return rejectAudioEl;
+}
+function loadRejectSound(){
+  if(rejectBuffer) return Promise.resolve(rejectBuffer);
+  if(rejectBufferLoading) return rejectBufferLoading;
+  const ctx = getAudioCtx();
+  if(!ctx || !window.fetch) return Promise.resolve(null);
+  rejectBufferLoading = fetch(REJECT_SOUND_URL).then(r=>{
+    if(!r.ok) throw new Error('HTTP '+r.status);
+    return r.arrayBuffer();
+  }).then(ab=> new Promise((res, rej)=>{
+    // Safari القديم بيدعم الـ callbacks بس، والحديث بيرجّع Promise
+    const p = ctx.decodeAudioData(ab, res, rej);
+    if(p && p.then) p.then(res, rej);
+  })).then(buf=>{ rejectBuffer = buf; return buf; }).catch(err=>{
+    console.warn('تعذّر تحميل صوت التنبيه:', err);
+    rejectBufferLoading = null;   // نحاول تاني بعدين
+    return null;
+  });
+  return rejectBufferLoading;
+}
+function unlockAudio(){
+  const ctx = getAudioCtx();
+  if(ctx){
+    resumeAudioCtx();
+    // iOS القديم محتاج صوت فعلي يبدأ جوه اللمسة عشان يفتح الـ Web Audio
+    if(!unlockAudio.done){
+      unlockAudio.done = true;
+      try{ const b = ctx.createBuffer(1, 1, 22050); const s = ctx.createBufferSource(); s.buffer = b; s.connect(ctx.destination); s.start(0); }catch(e){}
+    }
+    if(!rejectBuffer) loadRejectSound();
+  }
+  // نفتح عنصر <audio> مرة واحدة جوه تفاعل حقيقي (مهم للآيفون) بتشغيله مكتوم ثانية
+  if(!rejectElUnlocked){
+    const el = getRejectAudioEl();
+    if(el.paused){
+      rejectElUnlocked = true;
+      el.muted = true;
+      try{
+        const p = el.play();
+        const done = ()=>{ if(el.muted){ el.pause(); el.currentTime = 0; el.muted = false; } };
+        if(p && p.then) p.then(done, ()=>{ el.muted = false; rejectElUnlocked = false; }); else done();
+      }catch(e){ el.muted = false; rejectElUnlocked = false; }
+    }
+  }
+}
+['pointerdown','touchend','mousedown','keydown','click'].forEach(ev=>
+  document.addEventListener(ev, unlockAudio, { capture:true, passive:true }));
+document.addEventListener('visibilitychange', ()=>{ if(document.visibilityState==='visible') resumeAudioCtx(); });
+window.addEventListener('pageshow', resumeAudioCtx);
+window.addEventListener('focus', resumeAudioCtx);
+// تحميل مسبق أول ما البرنامج يفتح (الـ AudioContext ممكن يتعمل وهو موقوف، والفكّ بيشتغل عادي)
+setTimeout(()=>{ loadRejectSound(); getRejectAudioEl(); }, 0);
 /* ---- تحكّم في صوت "الشهر مش مدفوع" (محفوظ على الجهاز نفسه) ----
    الأوضاع:
    auto    = تلقائي بحسب التحصيل المتأخر: قبل يوم التحصيل (افتراضي 28) بيبص على الشهر اللي فات، ومن يوم التحصيل بيبص على الشهر الحالي.
@@ -1322,7 +1400,7 @@ function refreshSoundBtn(){
   const b = document.getElementById('soundToggleBtn'); if(!b) return;
   const mode = unpaidSoundMode();
   b.textContent = mode==='off' ? '🔕' : '🔔';
-  b.title = mode==='off' ? 'صوت تنبيه عدم الدفع متوقف — اضغط للإعدادات' : `صوت تنبيه عدم الدفع شغّال (بيفحص دفع ${ymLabelAr(soundTargetYm())}) — اضغط للإعدادات`;
+  b.title = mode==='off' ? 'صوت تنبيه عدم الدفع متوقف — اضغط للإعدادات' : `صوت تنبيه عدم الدفع شغّال (بيفحص دفع ${scanCheckMonths().map(ymLabelAr).join(' و ')}) — اضغط للإعدادات`;
   b.classList.toggle('sound-off', mode==='off');
 }
 function openSoundSettings(){
@@ -1334,14 +1412,14 @@ function openSoundSettings(){
       <div class="modal-head"><h3>🔔 صوت تنبيه عدم الدفع</h3><button class="close" id="sndClose">×</button></div>
       <div class="modal-body">
         <div style="display:flex;flex-direction:column;gap:8px;">
-          ${opt('auto','تلقائي (للتحصيل المتأخر)','قبل يوم التحصيل بيفحص الشهر اللي فات، ومن يوم التحصيل بيفحص الشهر الحالي.')}
+          ${opt('auto','تلقائي (للتحصيل المتأخر)','قبل يوم التحصيل بيفحص الشهر اللي فات، ومن يوم التحصيل بيفحص الشهر الحالي والشهر اللي فات.')}
           ${opt('current','دايمًا الشهر الحالي','يعمل صوت لأي طالب شهره الحالي مش مدفوع.')}
           ${opt('off','متوقف','مفيش صوت (الكارت الأحمر لسه بيظهر).')}
         </div>
         <div class="field" style="margin-top:12px;"><label>يوم بداية تحصيل الشهر الحالي (1–31)</label>
           <input type="number" id="sndDay" min="1" max="31" value="${collectDay()}"></div>
         <p class="meta" id="sndNow" style="margin:6px 0 0;"></p>
-        <div class="modal-actions"><button class="btn outline" id="sndCancel">إلغاء</button><button class="btn gold" id="sndSave">حفظ</button></div>
+        <div class="modal-actions"><button class="btn outline" id="sndTest" style="margin-inline-end:auto;">🔊 تجربة الصوت</button><button class="btn outline" id="sndCancel">إلغاء</button><button class="btn gold" id="sndSave">حفظ</button></div>
       </div>
     </div>`;
   document.body.appendChild(ov);
@@ -1351,9 +1429,10 @@ function openSoundSettings(){
     const m = ov.querySelector('input[name=sndMode]:checked').value;
     const d = Math.min(31, Math.max(1, parseInt(ov.querySelector('#sndDay').value,10)||28));
     const t = m==='current' ? ymKey() : (new Date().getDate() >= d ? ymKey() : prevYmKey());
-    ov.querySelector('#sndNow').textContent = m==='off' ? 'الصوت متوقف.' : `النهارده الصوت هيفحص دفع: ${ymLabelAr(t)}`;
+    ov.querySelector('#sndNow').textContent = m==='off' ? 'الصوت متوقف.' : `النهارده الصوت هيفحص دفع: ${(m==='auto' && t===ymKey()) ? ymLabelAr(prevYmKey())+' و '+ymLabelAr(t) : ymLabelAr(t)}`;
   };
   ov.addEventListener('input', upd); upd();
+  ov.querySelector('#sndTest').onclick = ()=>{ playScanTone('unpaid', true); showToast('🔊 لو مسمعتش الصوت: علّي صوت الجهاز واتأكد إن المتصفح مش مكتوم'); };
   ov.querySelector('#sndSave').onclick = ()=>{
     lsSet('dorosi-unpaid-mode', ov.querySelector('input[name=sndMode]:checked').value);
     lsSet('dorosi-collect-day', String(Math.min(31, Math.max(1, parseInt(ov.querySelector('#sndDay').value,10)||28))));
@@ -1366,74 +1445,106 @@ document.addEventListener('DOMContentLoaded', refreshSoundBtn);
   if(b) b.onclick = openSoundSettings;
   refreshSoundBtn();
 })();
-function playScanTone(type, forceSynth){
-  if(type === 'unpaid' && !unpaidSoundEnabled()) return;   // المدرّس قفل الصوت
+function vibrateUnpaid(){
+  try{ if(navigator.vibrate) navigator.vibrate([220, 90, 220, 90, 320]); }catch(e){}
+}
+function playRejectBuffer(ctx){
+  try{ if(rejectSource) rejectSource.stop(); }catch(e){}
+  const src = ctx.createBufferSource();
+  const gain = ctx.createGain();
+  src.buffer = rejectBuffer;
+  gain.gain.value = 1;
+  src.connect(gain); gain.connect(ctx.destination);
+  src.onended = ()=>{ if(rejectSource === src) rejectSource = null; };
+  src.start(0);
+  rejectSource = src;
+}
+// بيرجّع Promise: true لو الملف اشتغل
+function playRejectElement(){
+  const el = getRejectAudioEl();
   try{
-    // صوت رفض مخصص من ملف MP3 الذي اختاره المستخدم.
-    if(type === 'unpaid' && !forceSynth){
-      const audio = window.__scanRejectAudio || (window.__scanRejectAudio = new Audio('payment-rejected.mp3'));
-      audio.pause();
-      audio.currentTime = 0;
-      audio.volume = 1;
-      const playback = audio.play();
-      if(playback && typeof playback.catch === 'function'){
-        playback.catch(err => { console.warn('رفض تشغيل صوت التنبيه:', err); playScanTone('unpaid', true); });   // لو الملف فشل نشغّل نغمة الرفض بدل الصمت أو نغمة "مدفوع"
-      }
+    el.muted = false;
+    el.pause();
+    el.currentTime = 0;
+    el.volume = 1;
+    const p = el.play();
+    if(p && p.then) return p.then(()=>true, err=>{ console.warn('رفض تشغيل صوت التنبيه:', err); return false; });
+    return Promise.resolve(true);
+  }catch(err){ return Promise.resolve(false); }
+}
+// force = تشغيل الصوت حتى لو التنبيه متوقف (زرار التجربة)
+function playScanTone(type, force){
+  if(type === 'unpaid'){
+    if(!force && !unpaidSoundEnabled()) return;   // المدرّس قفل الصوت
+    vibrateUnpaid();
+  }
+  try{
+    const ctx = getAudioCtx();
+    resumeAudioCtx();   // لازم يتنادى جوه نفس الضغطة (سفاري)
+    if(type === 'unpaid'){
+      // الأسرع والأضمن: الصوت المتحمّل في الذاكرة لو الـ AudioContext شغّال فعلاً
+      if(ctx && rejectBuffer && ctx.state === 'running' && !PREFER_MEDIA_EL){ playRejectBuffer(ctx); return; }
+      playRejectElement().then(ok=>{
+        if(ok) return;
+        if(ctx && rejectBuffer && ctx.state === 'running'){ playRejectBuffer(ctx); return; }
+        playSynthTone('unpaid');
+      });
+      if(!rejectBuffer) loadRejectSound();
       return;
     }
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if(!AudioCtx) return;
-    if(!scanAudioContext) scanAudioContext = new AudioCtx();
-    const ctx = scanAudioContext;
-    const scheduleTones = ()=>{
-      const now = ctx.currentTime + 0.02;
-      if(type === 'unpaid'){
-        // نغمة رفض قوية: ثلاث نبضات حادة ومتدرجة، بطبقتين صوتيتين.
-        // استخدام square/sawtooth يجعلها أوضح من الـ sine الهادئ السابق.
-        const pattern = [
-          {t:0, d:.19, f1:330, f2:247},
-          {t:.27, d:.19, f1:277, f2:208},
-          {t:.54, d:.24, f1:220, f2:165}
-        ];
-        pattern.forEach(p=>{
-          [
-            {freq:p.f1, type:'square', level:.24},
-            {freq:p.f2, type:'sawtooth', level:.12}
-          ].forEach(layer=>{
-            const osc = ctx.createOscillator();
-            const gain = ctx.createGain();
-            const filter = ctx.createBiquadFilter();
-            osc.type = layer.type;
-            osc.frequency.setValueAtTime(layer.freq, now+p.t);
-            filter.type = 'lowpass';
-            filter.frequency.setValueAtTime(1500, now+p.t);
-            gain.gain.setValueAtTime(0.0001, now+p.t);
-            gain.gain.exponentialRampToValueAtTime(layer.level, now+p.t+.012);
-            gain.gain.setValueAtTime(layer.level, now+p.t+p.d-.035);
-            gain.gain.exponentialRampToValueAtTime(0.0001, now+p.t+p.d);
-            osc.connect(filter); filter.connect(gain); gain.connect(ctx.destination);
-            osc.start(now+p.t); osc.stop(now+p.t+p.d+.015);
-          });
-        });
-      }else{
-        // قبول هادئ ومختلف بوضوح عن إنذار عدم السداد.
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.setValueAtTime(880, now);
-        osc.frequency.setValueAtTime(1040, now+.09);
-        gain.gain.setValueAtTime(0.0001, now);
-        gain.gain.exponentialRampToValueAtTime(.10, now+.012);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now+.20);
-        osc.connect(gain); gain.connect(ctx.destination);
-        osc.start(now); osc.stop(now+.22);
-      }
-    };
-    if(ctx.state === 'suspended') ctx.resume().then(scheduleTones).catch(()=>{});
-    else scheduleTones();
+    playSynthTone(type);
   }catch(err){ console.warn('scan audio unavailable:', err); }
 }
+function playSynthTone(type){
+  const ctx = getAudioCtx();
+  if(!ctx) return;
+  resumeAudioCtx();
+  // الجدولة مباشرة: لو الـ context لسه بيصحى، النغمات هتطلع أول ما يشتغل
+  const now = ctx.currentTime + 0.02;
+  if(type === 'unpaid'){
+    // نغمة رفض قوية: ثلاث نبضات حادة ومتدرجة، بطبقتين صوتيتين.
+    const pattern = [
+      {t:0, d:.19, f1:330, f2:247},
+      {t:.27, d:.19, f1:277, f2:208},
+      {t:.54, d:.24, f1:220, f2:165}
+    ];
+    pattern.forEach(p=>{
+      [
+        {freq:p.f1, type:'square', level:.24},
+        {freq:p.f2, type:'sawtooth', level:.12}
+      ].forEach(layer=>{
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const filter = ctx.createBiquadFilter();
+        osc.type = layer.type;
+        osc.frequency.setValueAtTime(layer.freq, now+p.t);
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(1500, now+p.t);
+        gain.gain.setValueAtTime(0.0001, now+p.t);
+        gain.gain.exponentialRampToValueAtTime(layer.level, now+p.t+.012);
+        gain.gain.setValueAtTime(layer.level, now+p.t+p.d-.035);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now+p.t+p.d);
+        osc.connect(filter); filter.connect(gain); gain.connect(ctx.destination);
+        osc.start(now+p.t); osc.stop(now+p.t+p.d+.015);
+      });
+    });
+  }else{
+    // قبول هادئ ومختلف بوضوح عن إنذار عدم السداد.
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(880, now);
+    osc.frequency.setValueAtTime(1040, now+.09);
+    gain.gain.setValueAtTime(0.0001, now);
+    gain.gain.exponentialRampToValueAtTime(.10, now+.012);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now+.20);
+    osc.connect(gain); gain.connect(ctx.destination);
+    osc.start(now); osc.stop(now+.22);
+  }
+}
 
+// بعض الماسحات (خصوصًا على أندرويد) بتبعت Enter بـ keyCode 13 من غير e.key صحيح
+function isEnterKey(e){ return e.key==='Enter' || e.code==='Enter' || e.code==='NumpadEnter' || e.keyCode===13 || e.which===13; }
 function keepBarcodeFocus(){
   const scan = document.getElementById('scanInput');
   if(!scan || document.querySelector('.overlay')) return;
@@ -1468,9 +1579,7 @@ function handleGroupScan(code){
     document.getElementById('viewAnywayBtn').onclick=()=>openProfile(s.id); return;
   }
   const alreadyPresent=(s.attendance||{})[todayKey()] === 'present';
-  const scanYm = soundTargetYm();   // بالدفع المتأخر: الشهر اللي بيتحصّل دلوقتي (مش بالضرورة الشهر الحالي)
-  const scanPayment = payInfo(s, scanYm); // يحسب الدفعات الجزئية والإعفاء والسجلات القديمة بدقة
-  playScanTone(scanPayment.settled ? 'paid' : 'unpaid');   // نفس منطق الكارت الأحمر: غير مدفوع = صوت الملف
+  playScanTone(scanDueStatus(s).ok ? 'paid' : 'unpaid');   // نفس منطق الكارت الأحمر بالظبط (scanDueStatus)
   setActiveStudent(s);   // الطالب النشط = آخر طالب اتعرّف عليه بمسح RFID ناجح (بيتربط بيه الدفع السريع)
   markPresentToday(s);
   if(IN_SESSION_UI && ACTIVE_SESSION && !sessionScanOrder.includes(s.id)) sessionScanOrder.unshift(s.id);
@@ -2105,13 +2214,33 @@ function paymentYmOffset(offset){
   const d=new Date(); d.setDate(1); d.setMonth(d.getMonth()+offset); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}`;
 }
 function ymParts(ym){const [y,m]=ym.split('-').map(Number);return {year:y,month:m};}
+// حالة الدفع اللي بيتحكم فيها الصوت والكارت الأحمر مع بعض (لازم يكونوا متطابقين دايمًا):
+// بالتحصيل المتأخر (الوضع التلقائي): قبل يوم التحصيل (28) بنفحص الشهر اللي فات بس،
+// ومن يوم التحصيل بنفحص الشهر الحالي + الشهر اللي فات (لو لسه مسدّدش اللي فات يضرب برضه).
+// لو الطالب ماكانش مسجّل في شهر (اتسجّل بعده) أو كان في الأرشيف، مش مطلوب منه دفعه.
+function scanCheckMonths(){
+  const target = soundTargetYm();
+  if(unpaidSoundMode()==='current') return [target];
+  return target===ymKey() ? [prevYmKey(), target] : [target];
+}
+function scanDueStatus(s){
+  const start = studentStartYm(s);
+  const unpaid = [];
+  scanCheckMonths().forEach(ym=>{
+    if(ym < start || inArchiveGap(s, ym)) return;
+    const info = payInfo(s, ym);
+    if(!info.settled) unpaid.push({ ym, info });
+  });
+  return { unpaid, ok: unpaid.length===0 };
+}
 function renderScanResultCard(s,justRegistered){
   const box=document.getElementById('scanResult');
   const currentYm=paymentYmOffset(0), prevYm=paymentYmOffset(-1);
   const currentPay=s.payments?.[currentYm]; const prevPay=s.payments?.[prevYm];
   const currentPaid=payInfo(s,currentYm).settled, prevPaid=payInfo(s,prevYm).settled;
-  const currentPaymentInfo=payInfo(s,currentYm);
-  const paymentWarningHtml=currentPaid ? '' : `<div class="scan-payment-alert" role="status" aria-live="polite"><strong>⚠ تنبيه: الطالب لم يسدد اشتراك الشهر الحالي</strong><span>${currentPaymentInfo.partial ? `مدفوع ${currentPaymentInfo.received.toLocaleString('ar-EG')} من ${currentPaymentInfo.due.toLocaleString('ar-EG')} جنيه — المتبقي ${currentPaymentInfo.remaining.toLocaleString('ar-EG')} جنيه` : 'لم يتم تسجيل أي دفعة لهذا الشهر'}</span></div>`;
+  const dueSt=scanDueStatus(s), alertOk=dueSt.ok;
+  const dueLine=({ym,info})=>`<span>شهر ${escapeHtml(ymLabelAr(ym))}: ${info.partial ? `مدفوع ${info.received.toLocaleString('ar-EG')} من ${info.due.toLocaleString('ar-EG')} جنيه — المتبقي ${info.remaining.toLocaleString('ar-EG')} جنيه` : 'لم يتم تسجيل أي دفعة'}</span>`;
+  const paymentWarningHtml=alertOk ? '' : `<div class="scan-payment-alert" role="status" aria-live="polite"><strong>⚠ تنبيه: الطالب لم يسدد اشتراك ${dueSt.unpaid.map(u=>'شهر '+escapeHtml(ymLabelAr(u.ym))).join(' و ')}</strong>${dueSt.unpaid.map(dueLine).join('')}</div>`;
   const curNum=ymParts(currentYm).month, prevNum=ymParts(prevYm).month;
   const last=getLastSessionInfo(s);
   const lastHtml=!last?`<span class="pill warn">لا يوجد حصص سابقة</span>`:`<span class="pill ${last.status==='present'?'paid':'unpaid'}">${last.status==='present'?'✔ حاضر الحصة اللي فاتت':'✘ غايب الحصة اللي فاتت'} (${escapeHtml(last.date)})</span>`;
@@ -2119,7 +2248,7 @@ function renderScanResultCard(s,justRegistered){
   if(currentPaid){payHtml=`<span class="pill paid">دفع شهر ${curNum} ✓</span>${!prevPaid?`<div style="margin-top:7px;"><span class="pill unpaid">لم يتم دفع شهر ${prevNum}</span></div>`:''}`;}
   else if(prevPaid){payHtml=`<div style="display:flex;flex-direction:column;gap:8px;"><span class="pill paid" style="width:max-content;">دفع شهر ${prevNum} ✓</span><button class="btn gold" id="payCurrentBtn">💳 دفع الشهر الحالي (${curNum})</button></div>`;}
   else{payHtml=`<div style="display:flex;flex-direction:column;gap:8px;"><span class="pill unpaid" style="width:max-content;">لم يتم دفع شهر ${prevNum}</span><div class="sr-actions" style="margin-top:0;"><button class="btn gold" id="payCurrentBtn">💳 دفع الشهر الحالي (${curNum})</button><button class="btn outline" id="payPreviousBtn">💳 دفع الشهر السابق (${prevNum})</button></div></div>`;}
-  box.innerHTML=`${paymentWarningHtml}<div class="card scan-result-card ${currentPaid?'':'miss'}"><div class="sr-head"><div><p class="sr-name">${currentPaid?'✔':'⚠'} ${escapeHtml(s.name)}</p><div style="color:var(--ink-soft);font-size:12px;">${justRegistered?'تم تسجيل حضور اليوم':'الطالب مسجّل حضور اليوم بالفعل'}</div><div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${lastHtml}</div></div><div>${payHtml}</div></div><div class="info-grid" style="margin-top:12px;"><div class="info-item"><div class="k">تليفون الطالب</div><div class="v">${escapeHtml(s.phone||'—')}</div></div><div class="info-item"><div class="k">تليفون ولي الأمر</div><div class="v">${escapeHtml(s.parentPhone||'—')}</div></div><div class="info-item"><div class="k">الاشتراك الشهري${getGroup(s.groupId)?` — ${escapeHtml(getGroup(s.groupId).name)}`:''}</div><div class="v">${feeDisplayHtml(s, currentYm)}</div></div></div><div class="sr-hint">⌨ <span class="kbd">Shift</span>+<span class="kbd">Enter</span> دفع الشهر الحالي · <span class="kbd">Shift</span>+<span class="kbd">M</span> شهر سابق · <span class="kbd">Shift</span>+<span class="kbd">P</span> دفع سريع · <span class="kbd">Esc</span> إلغاء</div><div class="sr-actions"><button class="btn outline" id="editFromScanBtn">✎ تعديل بيانات</button><button class="btn outline" id="fullProfileBtn">📅 السجل الكامل</button></div></div>`;
+  box.innerHTML=`${paymentWarningHtml}<div class="card scan-result-card ${alertOk?'':'miss'}"><div class="sr-head"><div><p class="sr-name">${alertOk?'✔':'⚠'} ${escapeHtml(s.name)}</p><div style="color:var(--ink-soft);font-size:12px;">${justRegistered?'تم تسجيل حضور اليوم':'الطالب مسجّل حضور اليوم بالفعل'}</div><div style="margin-top:8px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">${lastHtml}</div></div><div>${payHtml}</div></div><div class="info-grid" style="margin-top:12px;"><div class="info-item"><div class="k">تليفون الطالب</div><div class="v">${escapeHtml(s.phone||'—')}</div></div><div class="info-item"><div class="k">تليفون ولي الأمر</div><div class="v">${escapeHtml(s.parentPhone||'—')}</div></div><div class="info-item"><div class="k">الاشتراك الشهري${getGroup(s.groupId)?` — ${escapeHtml(getGroup(s.groupId).name)}`:''}</div><div class="v">${feeDisplayHtml(s, currentYm)}</div></div></div><div class="sr-hint">⌨ <span class="kbd">Shift</span>+<span class="kbd">Enter</span> دفع الشهر الحالي · <span class="kbd">Shift</span>+<span class="kbd">M</span> شهر سابق · <span class="kbd">Shift</span>+<span class="kbd">P</span> دفع سريع · <span class="kbd">Esc</span> إلغاء</div><div class="sr-actions"><button class="btn outline" id="editFromScanBtn">✎ تعديل بيانات</button><button class="btn outline" id="fullProfileBtn">📅 السجل الكامل</button></div></div>`;
   function recordPayment(ym){
     openPaymentModal(s, ym, ()=>{ renderScanResultCard(s,false); renderGroupStudentList(); renderGroupStats(); renderGroupPayments(); });
   }
