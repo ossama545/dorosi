@@ -1668,16 +1668,26 @@ function prettyDate(dateKey){
 }
 
 // آخر الدرجات مرتبة من الأحدث
+// لو امتحانين بنفس التاريخ: اللي اترصد آخر (آخر واحد في المصفوفة) يطلع الأول
 function studentGrades(s){
-  return (s.grades||[]).slice().sort((a,b)=> (b.date||'').localeCompare(a.date||''));
+  return (s.grades||[]).map((g,i)=>({g,i}))
+    .sort((a,b)=> (b.g.date||'').localeCompare(a.g.date||'') || (b.i - a.i))
+    .map(x=>x.g);
 }
+const GRADES_MSG_MAX_DAYS = 60;   // رسالة الغياب بتاخد الدرجات اللي من آخر 60 يوم بس
 function gradePct(gr){
   const max = Number(gr.max)||0;
   if(!max) return null;
   return Math.round((Number(gr.score)/max)*100);
 }
-function gradesBlock(s, limit){
-  const list = studentGrades(s).slice(0, limit||2);
+function gradesBlock(s, limit, maxAgeDays){
+  let list = studentGrades(s);
+  if(maxAgeDays){
+    const d = new Date(); d.setDate(d.getDate() - maxAgeDays);
+    const from = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
+    list = list.filter(gr=> gr.date && gr.date >= from);   // درجة قديمة أو من غير تاريخ مش "آخر الدرجات"
+  }
+  list = list.slice(0, limit||2);
   if(!list.length) return '';
   const lines = list.map(gr=>{
     const pct = gradePct(gr);
@@ -1689,12 +1699,13 @@ function gradesBlock(s, limit){
 function buildParentMessage(s, streak, withGrades){
   const dates = streak.map(d=>'• '+prettyDate(d)).join('\n');
   return (SETTINGS.msgTemplate || DEFAULT_MSG)
-    .replace(/\{name\}/g, s.name)
-    .replace(/\{count\}/g, streak.length)
-    .replace(/\{dates\}/g, dates)
-    .replace(/\{grades\}/g, withGrades ? gradesBlock(s,2) : '')
-    .replace(/\{group\}/g, getGroup(s.groupId)?.name || '')
-    .replace(/\{teacher\}/g, SETTINGS.teacherName || '')
+    // replacer كدالة: عشان علامات زي $& في الاسم أو الدرجات متتفسّرش كأوامر استبدال
+    .replace(/\{name\}/g, ()=> s.name || '')
+    .replace(/\{count\}/g, ()=> String(streak.length))
+    .replace(/\{dates\}/g, ()=> dates)
+    .replace(/\{grades\}/g, ()=> withGrades ? gradesBlock(s, 2, GRADES_MSG_MAX_DAYS) : '')
+    .replace(/\{group\}/g, ()=> getGroup(s.groupId)?.name || '')
+    .replace(/\{teacher\}/g, ()=> SETTINGS.teacherName || '')
     .replace(/\n{3,}/g,'\n\n')
     .trim();
 }
@@ -1917,7 +1928,7 @@ function openGradesModal(group){
       <div class="search-row"><input type="text" id="gr_search" placeholder="🔍 ابحث بالاسم عشان تلاقي دور الطالب بسرعة..."></div>
       <div class="grades-entry" id="gr_rows">
         ${members.map(s=>`
-          <div class="grade-row" data-name="${escapeHtml(s.name.toLowerCase())}">
+          <div class="grade-row" data-name="${escapeHtml(normalizeAr(s.name))}">
             <span class="gname">${escapeHtml(s.name)}</span>
             <input type="number" class="gscore" data-id="${escapeHtml(s.id)}" min="0" step="0.5" placeholder="—">
           </div>`).join('')}
@@ -1937,7 +1948,7 @@ function openGradesModal(group){
   const searchInput = ov.querySelector('#gr_search');
   const noMatch = ov.querySelector('#gr_noMatch');
   searchInput.addEventListener('input', ()=>{
-    const q = searchInput.value.trim().toLowerCase();
+    const q = normalizeAr(searchInput.value);   // نفس توحيد الحروف بتاع التحضير بالاسم (أ/ا، ة/ه، ى/ي)
     let visibleCount = 0;
     rows.forEach(row=>{
       const match = !q || row.dataset.name.includes(q);
@@ -2073,11 +2084,13 @@ function openSingleGradeModal(s){
   ov.querySelector('#sg_cancel').onclick = ()=>ov.remove();
   ov.querySelector('#sg_save').onclick = async ()=>{
     const name = ov.querySelector('#sg_name').value.trim();
-    const score = Number(ov.querySelector('#sg_score').value);
+    const scoreRaw = ov.querySelector('#sg_score').value.trim();
+    const score = Number(scoreRaw);
     const max = Number(ov.querySelector('#sg_max').value);
     const date = ov.querySelector('#sg_date').value || todayKey();
     if(!name){ showToast('اكتب اسم الامتحان'); return; }
     if(!Number.isFinite(max)||max<=0){ showToast('اكتب الدرجة النهائية'); return; }
+    if(scoreRaw===''){ showToast('اكتب درجة الطالب'); ov.querySelector('#sg_score').focus(); return; }   // الخانة الفاضية كانت بتتحفظ صفر
     if(!Number.isFinite(score)||score<0||score>max){ showToast('الدرجة غير صالحة'); return; }
     const res = upsertGrade(s, { name, score, max, date, examId: findExamIdFor(name, date, max) || uid('ex') });
     await saveData();
