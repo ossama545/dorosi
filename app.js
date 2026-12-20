@@ -428,7 +428,7 @@ function softRefresh(){
   const vis = id => { const el = document.getElementById(id); return el && el.style.display !== 'none'; };
   try{
     if(vis('groupsView')){ renderDashboardStats(); try{ renderGroupsList(); }catch(e){} }
-    else if(vis('groupView') && IN_SESSION_UI){ renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList(); }
+    else if(vis('groupView') && IN_SESSION_UI){ renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList(); renderSessionLastAbsentList(); }
     else if(vis('groupView')){ renderGroupStudentList(); renderGroupStats(); renderGroupPayments(); }
     else if(vis('incomeView')) renderIncomeData();
     else if(vis('arrearsView')) renderArrears();
@@ -673,8 +673,57 @@ function sessionLabel(rec){
   const firstDay = days[0] ? prettyDate(days[0]) : '';
   return { names, firstDay, daysCount: days.length };
 }
+/* ============ بحث عام في الشاشة الرئيسية (كل الطلاب + الأرشيف) ============ */
+const toLatinDigits = t => (t||'').toString().replace(/[٠-٩]/g, d=>'٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, d=>'۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+function globalSearchMatches(qRaw){
+  const q = normalizeAr(toLatinDigits(qRaw));
+  if(!q) return [];
+  const digits = q.replace(/\D/g,'');
+  const test = s=> normalizeAr(s.name).includes(q)
+    || (digits.length>=3 && (toLatinDigits(s.phone).replace(/\D/g,'').includes(digits) || toLatinDigits(s.parentPhone).replace(/\D/g,'').includes(digits)))
+    || (s.barcode && normalizeAr(toLatinDigits(s.barcode)).includes(q));
+  const rank = s=> normalizeAr(s.name).startsWith(q) || String(s.barcode||'')===qRaw.trim() ? 0 : 1;
+  const act = DATA.filter(test).sort((a,b)=> rank(a)-rank(b) || a.name.localeCompare(b.name,'ar'));
+  const arc = ARCHIVE.filter(test).sort((a,b)=> a.name.localeCompare(b.name,'ar'));
+  return act.map(s=>({s, archived:false})).concat(arc.map(s=>({s, archived:true})));
+}
+function renderGlobalSearch(){
+  const input = document.getElementById('globalSearchInput'), box = document.getElementById('globalSearchResults');
+  if(!input || !box) return;
+  const qRaw = input.value.trim();
+  if(normalizeAr(qRaw).length < 2){ box.innerHTML = ''; return; }
+  const all = globalSearchMatches(qRaw), shown = all.slice(0, 25);
+  if(!all.length){ box.innerHTML = `<div class="manual-item"><div class="name" style="font-weight:500;color:var(--ink-soft);">مفيش طالب مطابق 🤔</div></div>`; return; }
+  box.innerHTML = shown.map(({s, archived})=>{
+    const g = getGroup(s.groupId);
+    let pill;
+    if(archived) pill = `<span class="pill warn">📦 في الأرشيف</span>`;
+    else{
+      const st = scanDueStatus(s);
+      pill = st.ok ? `<span class="pill paid">✔ مدفوع</span>` : `<span class="pill unpaid">مدفوعش ${st.unpaid.map(u=>ymParts(u.ym).month).join(' و ')}</span>`;
+    }
+    const meta = [archived ? 'أرشيف' : (g ? escapeHtml(g.name) : 'بدون مجموعة'),
+                  s.phone ? '📞 '+escapeHtml(s.phone) : '', s.barcode ? '🪪 '+escapeHtml(s.barcode) : ''].filter(Boolean).join(' &nbsp;|&nbsp; ');
+    return `<div class="manual-item gs-item ${archived?'out':''}" data-id="${escapeHtml(s.id)}" data-arch="${archived?1:0}" style="cursor:pointer;">
+      <div><div class="name">${escapeHtml(s.name)}</div><div class="meta">${meta}</div></div>${pill}</div>`;
+  }).join('') + (all.length > shown.length ? `<p class="scan-hint">+ ${all.length-shown.length} نتيجة تانية — كمّل كتابة عشان تضيّق البحث</p>` : '');
+  box.querySelectorAll('.gs-item').forEach(row=> row.onclick = ()=> openGlobalResult(row.dataset.id, row.dataset.arch==='1'));
+}
+function openGlobalResult(id, archived){
+  if(archived) openRestoreModal(id, ()=>{ renderGroupsList(); renderGlobalSearch(); });
+  else openProfile(id);
+}
+(function initGlobalSearch(){
+  const input = document.getElementById('globalSearchInput'); if(!input) return;
+  input.addEventListener('input', renderGlobalSearch);
+  input.addEventListener('keydown', e=>{
+    if(isEnterKey(e)){ e.preventDefault(); const first = document.querySelector('#globalSearchResults .gs-item'); if(first) openGlobalResult(first.dataset.id, first.dataset.arch==='1'); }
+    else if(e.key==='Escape'){ input.value=''; renderGlobalSearch(); }
+  });
+})();
 function renderGroupsList(){
   renderDashboardStats();
+  renderGlobalSearch();
   renderPricingBox();
   const grid = document.getElementById('groupGrid');
   const pendingCount = SESSIONS.filter(x=>x.status==='pending').length;
@@ -970,18 +1019,84 @@ function renderSessionView(){
     </div>
     <div id="scanResult"></div>
     <div class="stats-row" id="sessionCounterRow" style="margin-top:16px;"></div>
-    <div class="section-title"><span>✅ الطلاب اللي حضروا</span><div class="line"></div></div>
-    <button class="btn outline small" id="addStudentBtn" style="margin-bottom:10px;">+ طالب جديد</button>
-    <div class="student-list" id="sessionPresentList"></div>
-    <div class="section-title" style="margin-top:18px;"><span>⏳ لسه محسمناش موقفهم</span><div class="line"></div></div>
-    <p class="scan-hint">دول طلاب من مجموعات الحصة لسه معملهمش تسجيل حضور؛ مش هيتسجلوا "غايب" نهائيًا إلا لما يوم مجموعتهم الأصلية ييجي وتُقفل الحصة.</p>
-    <div class="student-list" id="sessionPendingList"></div>`;
+    <div class="session-tabs" id="sessionTabs" role="tablist">
+      <button data-st="present" role="tab">✅ حضروا <span class="st-cnt" id="stCnt_present"></span></button>
+      <button data-st="pending" role="tab">⏳ لسه محسمناش <span class="st-cnt" id="stCnt_pending"></span></button>
+      <button data-st="lastAbsent" role="tab">🚫 غابوا الحصة اللي فاتت <span class="st-cnt" id="stCnt_lastAbsent"></span></button>
+    </div>
+    <div class="session-pane" data-pane="present">
+      <button class="btn outline small" id="addStudentBtn" style="margin-bottom:10px;">+ طالب جديد</button>
+      <div class="student-list" id="sessionPresentList"></div>
+    </div>
+    <div class="session-pane" data-pane="pending">
+      <p class="scan-hint">دول طلاب من مجموعات الحصة لسه معملهمش تسجيل حضور؛ مش هيتسجلوا "غايب" نهائيًا إلا لما يوم مجموعتهم الأصلية ييجي وتُقفل الحصة.</p>
+      <div class="student-list" id="sessionPendingList"></div>
+    </div>
+    <div class="session-pane" data-pane="lastAbsent">
+      <p class="scan-hint">طلاب مجموعات الحصة اللي اتسجّلوا "غايب" في آخر حصة لمجموعتهم قبل الحصة دي. اللي لسه ماحضرش النهارده بيظهر الأول.</p>
+      <div class="student-list" id="sessionLastAbsentList"></div>
+    </div>`;
   document.getElementById('backToGroups').onclick=goBack;
   document.getElementById('addStudentBtn').onclick=()=>openStudentModal(null,'',ACTIVE_SESSION.groupIds[0]);
   const scan=document.getElementById('scanInput'); scan.focus(); scan.addEventListener('keydown',e=>{if(isEnterKey(e)){e.preventDefault();const code=scan.value.trim();scan.value='';if(code){handleGroupScan(code);keepBarcodeFocus();}}});
   document.getElementById('closeSessionBtn').onclick=closeActiveSession;
   initManualAttendance();
-  renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList();
+  document.querySelectorAll('#sessionTabs button').forEach(b=> b.onclick = ()=>{ SESSION_TAB = b.dataset.st; applySessionTab(); });
+  applySessionTab();
+  renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList(); renderSessionLastAbsentList();
+}
+/* ---- تبويبات شاشة الحصة: حضروا / لسه محسمناش / غابوا الحصة اللي فاتت ---- */
+let SESSION_TAB = 'present';
+function applySessionTab(){
+  document.querySelectorAll('#sessionTabs button').forEach(b=>{ const on = b.dataset.st===SESSION_TAB; b.classList.toggle('active', on); b.setAttribute('aria-selected', on?'true':'false'); });
+  document.querySelectorAll('.session-pane').forEach(p=> p.style.display = p.dataset.pane===SESSION_TAB ? '' : 'none');
+}
+function setSessionTabCount(key, n){ const el = document.getElementById('stCnt_'+key); if(el) el.textContent = `(${n})`; }
+// آخر تاريخ حصة مسجّل لطلاب مجموعة معيّنة قبل تاريخ معيّن (حاضر أو غايب)
+function groupPrevSessionDate(gid, members, beforeDate){
+  let best = '';
+  members.forEach(s=>{
+    if(s.groupId!==gid) return;
+    Object.keys(s.attendance||{}).forEach(d=>{ if(d < beforeDate && d > best) best = d; });
+  });
+  return best;
+}
+function renderSessionLastAbsentList(){
+  const list = document.getElementById('sessionLastAbsentList');
+  if(!list || !ACTIVE_SESSION) return;
+  const today = todayKey();
+  const sessionDates = Array.from(new Set([...(ACTIVE_SESSION.days||[]), today])).sort();
+  const firstDay = sessionDates[0];
+  const members = DATA.filter(s=>ACTIVE_SESSION.groupIds.includes(s.groupId));
+  const items = [];
+  ACTIVE_SESSION.groupIds.forEach(gid=>{
+    const date = groupPrevSessionDate(gid, members, firstDay);
+    if(!date) return;
+    members.forEach(s=>{
+      if(s.groupId!==gid || (s.attendance||{})[date]!=='absent') return;
+      const cameNow = sessionDates.some(d=>(s.attendance||{})[d]==='present');
+      items.push({ s, date, cameNow, streak: absenceStreakEndingAt(s, date).length });
+    });
+  });
+  items.sort((a,b)=> (a.cameNow - b.cameNow) || (b.streak - a.streak) || a.s.name.localeCompare(b.s.name,'ar'));
+  setSessionTabCount('lastAbsent', items.length);
+  if(!items.length){
+    list.innerHTML = `<div class="empty">محدش غاب الحصة اللي فاتت 🎉</div>`;
+    return;
+  }
+  list.innerHTML = items.map(({s, date, cameNow, streak})=>{
+    const g = getGroup(s.groupId);
+    const streakTxt = streak>1 ? ` — غاب ${streak} حصص متتالية` : '';
+    return `
+    <div class="student-row" data-id="${escapeHtml(s.id)}">
+      <div>
+        <div class="name">${escapeHtml(s.name)}</div>
+        <div class="meta">${g?escapeHtml(g.name):'بدون مجموعة'} &nbsp;|&nbsp; غاب ${escapeHtml(prettyDate(date))}${streakTxt}${s.parentPhone?(' &nbsp;|&nbsp; ولي الأمر 📞 '+escapeHtml(s.parentPhone)):''}</div>
+      </div>
+      <span class="pill ${cameNow?'paid':'unpaid'}">${cameNow?'✔ حضر النهارده':'لسه ماجاش'}</span>
+    </div>`;
+  }).join('');
+  list.querySelectorAll('.student-row').forEach(row=>{ row.onclick=()=>openProfile(row.dataset.id); });
 }
 
 function renderSessionCounter(){
@@ -1001,6 +1116,7 @@ function renderSessionCounter(){
 function renderSessionPresentList(){
   const list=document.getElementById('sessionPresentList');
   if(!list) return;
+  setSessionTabCount('present', sessionScanOrder.length);
   if(sessionScanOrder.length===0){
     list.innerHTML=`<div class="empty">لسه محدش سكان كارته 🪪</div>`;
     return;
@@ -1034,6 +1150,7 @@ function renderSessionPendingList(){
   const members=DATA.filter(s=>ACTIVE_SESSION.groupIds.includes(s.groupId));
   const pending = members.filter(s=> !sessionDates.some(d=>(s.attendance||{})[d]==='present'))
                           .sort((a,b)=>a.name.localeCompare(b.name,'ar'));
+  setSessionTabCount('pending', pending.length);
   if(pending.length===0){
     list.innerHTML = `<div class="empty">كل الطلاب حضروا ✔</div>`;
     return;
@@ -1585,7 +1702,7 @@ function handleGroupScan(code){
   if(IN_SESSION_UI && ACTIVE_SESSION && !sessionScanOrder.includes(s.id)) sessionScanOrder.unshift(s.id);
   saveData();
   renderScanResultCard(s,!alreadyPresent);
-  if(IN_SESSION_UI){ renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList(); }
+  if(IN_SESSION_UI){ renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList(); renderSessionLastAbsentList(); }
   else { renderGroupStudentList(); renderGroupStats(); }
 }
 /* ============ إخطار أولياء الأمور (واتساب يدوي بضغطة زرار) ============ */
@@ -2209,7 +2326,7 @@ function manualMarkPresent(id){
   saveData();
   showToast(alreadyPresent ? `${s.name} كان متسجّل حاضر بالفعل` : `تم تسجيل حضور ${s.name} بالاسم ✔`);
   renderScanResultCard(s,!alreadyPresent);
-  if(IN_SESSION_UI){ renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList(); }
+  if(IN_SESSION_UI){ renderSessionCounter(); renderSessionPresentList(); renderSessionPendingList(); renderSessionLastAbsentList(); }
   else { renderGroupStudentList(); renderGroupStats(); }
   const input=document.getElementById('manualAttInput');
   if(input){ input.value=''; input.focus(); }
